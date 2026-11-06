@@ -225,18 +225,19 @@ def _unknown(argument: str) -> str:
     return message
 
 
-def _run_action(window: MainWindow, action: str, paths: list[str]) -> None:
-    """Carry out a right-click action, then leave the window open."""
+def _run_action(window: MainWindow, action: str, paths: list[str]) -> bool:
+    """Carry out a right-click action.  True when all of it succeeded."""
     if not paths:
-        return
+        return False
     if action == "--add":
-        window.cmd_add(paths)
-    elif action == "--extract-here":
-        window.extract_paths(paths, ask_options=False)
-    elif action == "--extract-to":
-        window.extract_paths(paths, ask_options=True)
-    elif action == "--test":
-        window.test_paths(paths)
+        return window.cmd_add(paths)
+    if action == "--extract-here":
+        return window.extract_paths(paths, ask_options=False) == len(paths)
+    if action == "--extract-to":
+        return window.extract_paths(paths, ask_options=True) == len(paths)
+    if action == "--test":
+        return window.test_paths(paths) == len(paths)
+    return False
 
 
 def _inspect(targets: list[str]) -> int:
@@ -332,10 +333,10 @@ def main(argv: list[str] | None = None) -> int:
     # apply() also picks the matching icon build and sets the window icon.
     theme.apply(app, SETTINGS.get("view/theme"))
 
+    if action:
+        return _run_headless(app, action, paths)
+
     window = MainWindow()
-    if action == "--add" and paths:
-        # Adding starts from the folder the files live in.
-        window.navigate_to(os.path.dirname(paths[0]))
     window.show()
 
     if not action and paths:
@@ -354,9 +355,37 @@ def main(argv: list[str] | None = None) -> int:
     # Only when the user asked for it in Settings, and only on a timer once the
     # window is up: opening LinRAR must never wait on the network.
     window.start_update_check()
-    if action:
-        _run_action(window, action, paths)
     return app.exec()
+
+
+def _run_headless(app: QApplication, action: str, paths: list[str]) -> int:
+    """A right-click job: its own dialogs and progress box, and nothing else.
+
+    This is how WinRAR behaves from Explorer's menu, and the main window used
+    to open behind every one of these jobs and stay open after it, which
+    nobody who chose "Extract here" asked for.  The window object still
+    exists (the job is carried out by the same code the window's own buttons
+    use) but is never shown, unless the job hits a problem whose report
+    offers to browse somewhere and the user takes that offer.  LinRAR exits
+    when the job is done, with a status a script can test.
+    """
+    window = MainWindow(headless=True)
+    if action == "--add" and paths:
+        # New archives go beside the files, which is where the user was.
+        window.set_working_folder(os.path.dirname(paths[0]))
+    ok = _run_action(window, action, paths)
+
+    if not window.headless:
+        # Something in the job asked for the browser, and it is on screen now:
+        # from here on this is an ordinary session.
+        return app.exec()
+    if window.has_running_tasks():
+        # Still finishing in the background: stay until it reports in.
+        app.setQuitOnLastWindowClosed(False)
+        code = app.exec()
+        return code or (0 if ok else EXIT_FAILED)
+    window.finish_headless()
+    return 0 if ok else EXIT_FAILED
 
 
 if __name__ == "__main__":

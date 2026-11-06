@@ -27,6 +27,12 @@ class ProgressDialog(QDialog):
 
     The dialog owns the task's lifetime: closing it cancels, and the task's
     terminal signals close it.
+
+    *compact* is for a window with nothing behind it: an action started from
+    the file manager's right-click menu, where the progress box is all of
+    LinRAR there is on screen.  "Background" then minimises the box instead
+    of hiding it, because a hidden box would leave a job running with no way
+    left to see it or to cancel it.
     """
 
     cancelled = pyqtSignal()
@@ -37,6 +43,7 @@ class ProgressDialog(QDialog):
         task: Task,
         title: str = "Processing",
         total_bytes: int = 0,
+        compact: bool = False,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
@@ -52,6 +59,10 @@ class ProgressDialog(QDialog):
         self._finished = False
         self._started = False
         self._bytes_done = 0
+        self._compact = compact
+        #: Time spent paused, kept out of the clock and the speed.
+        self._paused_for = 0.0
+        self._paused_at = 0.0
         #: Archive being written, watched for the live compression ratio.
         self._ratio_path = ""
         #: Set when the user pressed "Background": the dialog closes but the
@@ -134,10 +145,19 @@ class ProgressDialog(QDialog):
             "Carry on in the background; LinRAR reports when it is done"
         )
         self.background_button.clicked.connect(self._on_background)
+        self.pause_button = QPushButton("Pause")
+        self.pause_button.setToolTip("Stop for now and carry on later")
+        self.pause_button.setCheckable(True)
+        self.pause_button.toggled.connect(self._on_pause)
         self.cancel_button = QPushButton("Cancel")
         self.cancel_button.clicked.connect(self._on_cancel)
-        buttons.addWidget(self.background_button)
-        buttons.addWidget(self.cancel_button)
+        for button in (
+            self.background_button, self.pause_button, self.cancel_button
+        ):
+            # Enter must never press Background or Pause by accident: the
+            # dialog has no default action, only an explicit Cancel.
+            button.setAutoDefault(False)
+            buttons.addWidget(button)
         layout.addLayout(buttons)
 
         task.fileChanged.connect(self._on_file)
@@ -203,8 +223,14 @@ class ProgressDialog(QDialog):
         elif files_done:
             self.files_label.setText(str(files_done))
 
+    def _elapsed(self) -> float:
+        now = self._paused_at or time.monotonic()
+        return max(0.0, now - self._start - self._paused_for)
+
     def _tick(self) -> None:
-        elapsed = time.monotonic() - self._start
+        if self._paused_at:
+            return
+        elapsed = self._elapsed()
         self.elapsed_label.setText(_clock(elapsed))
         percent = self.total_bar.value()
         if percent > 2 and elapsed > 1.0:
@@ -226,34 +252,79 @@ class ProgressDialog(QDialog):
         # Start the worker only once the dialog is on screen and the event loop
         # is running, so no completion signal can arrive before we can react.
         super().showEvent(event)
-        if not self._started:
-            self._started = True
+        if self._started:
+            return
+        self._started = True
+        if self.task.done:
+            # A job handed over already finished: its terminal signal went out
+            # before this window was listening, so finish on its behalf.
+            QTimer.singleShot(0, self._on_finished)
+        elif self.task.isRunning():
+            # Handed over mid-flight by a caller that gave it a moment to
+            # finish without a window; the clock started when the job did.
+            if self.task.started_at:
+                self._start = self.task.started_at
+            # Its progress so far went out before anybody was listening.
+            total = getattr(self.task, "_last_total", -1)
+            if total > 0:
+                self._on_total(total)
+            stats = getattr(self.task, "_stats", None)
+            if stats and any(stats):
+                self._on_stats(*stats)
+            self._tick()
+        else:
             self._start = time.monotonic()
             self.task.start()
 
     def _on_background(self) -> None:
-        """Close the window but leave the task running.
+        """Get the window out of the way but leave the task running.
 
         Hiding a modal dialog makes ``exec()`` return, so the caller must check
-        :attr:`backgrounded` and keep the task alive.
+        :attr:`backgrounded` and keep the task alive.  With no main window
+        behind it the box is minimised instead, and stays the job's handle.
         """
         if self._finished:
             self.accept()
             return
+        if self._compact:
+            self.showMinimized()
+            return
         self.backgrounded = True
         self._timer.stop()
         self.hide()
+
+    def _on_pause(self, paused: bool) -> None:
+        if self._finished:
+            return
+        if paused:
+            self._paused_at = time.monotonic()
+            self.task.ctx.pause()
+            self.pause_button.setText("Continue")
+            self.action_label.setText(f"Paused: {self.title}")
+            self.setWindowTitle(f"Paused  {self.title}")
+        else:
+            if self._paused_at:
+                self._paused_for += time.monotonic() - self._paused_at
+            self._paused_at = 0.0
+            self.task.ctx.resume()
+            self.pause_button.setText("Pause")
+            self.action_label.setText(self.title)
+            self.setWindowTitle(f"{self.total_bar.value()}%  {self.title}")
 
     def _on_cancel(self) -> None:
         if self._finished:
             self.reject()
             return
         self.cancel_button.setEnabled(False)
+        self.pause_button.setEnabled(False)
+        self._paused_at = 0.0
         self.action_label.setText("Cancelling...")
         self.task.cancel()
         self.cancelled.emit()
 
     def _on_finished(self, _payload=None) -> None:
+        if self._finished:
+            return
         self._finished = True
         self._timer.stop()
         self.accept()

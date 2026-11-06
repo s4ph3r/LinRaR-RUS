@@ -43,11 +43,24 @@ class Task(QThread):
         self.result: Any = None
         self.error: Optional[OperationError] = None
         self.started_at = 0.0
+        #: Set by the worker once ``work`` has returned or raised, *before*
+        #: the terminal signal goes out.  A window that connects to the task
+        #: after it has already finished (a quick job that never needed one)
+        #: reads this instead of waiting for a signal that has been sent.
+        self.done = False
 
         # Throttle progress signals; rar can emit hundreds per second.
         self._last_emit = 0.0
         self._last_percent = -1
         self._last_total = -1
+        #: File names arrive once per member, which for an archive of small
+        #: files is thousands a second: far more than a label can show, and
+        #: every one of them a queued call into the GUI thread.
+        self._last_file = 0.0
+        #: The newest name not yet shown.  Sent with the next progress report
+        #: once the throttle allows, so a large file that starts a moment
+        #: after a small one is still the name on screen while it runs.
+        self._pending_file: Optional[str] = None
 
         self._last_stats = 0.0
         self._stats: tuple[int, int, int, int] = (0, 0, 0, 0)
@@ -63,6 +76,17 @@ class Task(QThread):
     # -- context callbacks (worker thread) ---------------------------------
 
     def _on_file(self, name: str) -> None:
+        self._pending_file = name
+        self._flush_file()
+
+    def _flush_file(self) -> None:
+        if self._pending_file is None:
+            return
+        now = time.monotonic()
+        if now - self._last_file < 0.05:
+            return
+        self._last_file = now
+        name, self._pending_file = self._pending_file, None
         self.fileChanged.emit(name)
 
     def _throttled(self) -> bool:
@@ -73,6 +97,7 @@ class Task(QThread):
         return False
 
     def _on_percent(self, value: int) -> None:
+        self._flush_file()
         if value == self._last_percent:
             return
         if value not in (0, 100) and self._throttled():
@@ -81,6 +106,7 @@ class Task(QThread):
         self.percentChanged.emit(value)
 
     def _on_total(self, value: int) -> None:
+        self._flush_file()
         if value == self._last_total:
             return
         self._last_total = value
@@ -89,6 +115,7 @@ class Task(QThread):
     def _on_stats(
         self, files_done: int, files_total: int, bytes_done: int, bytes_total: int
     ) -> None:
+        self._flush_file()
         stats = (files_done, files_total, bytes_done, bytes_total)
         if stats == self._stats:
             return
@@ -109,16 +136,20 @@ class Task(QThread):
             self.result = self.work(self.ctx)
         except PasswordRequired as exc:
             self.error = exc
+            self.done = True
             self.passwordNeeded.emit(exc)
             return
         except OperationError as exc:
             self.error = exc
+            self.done = True
             self.failed.emit(exc)
             return
         except Exception as exc:  # noqa: BLE001 - surface anything unexpected
             self.error = OperationError(str(exc) or exc.__class__.__name__)
+            self.done = True
             self.failed.emit(self.error)
             return
+        self.done = True
         self.succeeded.emit(self.result)
 
     @property

@@ -553,6 +553,13 @@ def _artwork(colors: Colors) -> dict[str, str]:
 
     try:
         folder = _cache_dir(colors.mode)
+        # Painted by an earlier run in the same colours: the files on disk are
+        # already the right ones, so start-up need not paint and rewrite all
+        # seventy-six of them again.
+        reused = _read_stamp(folder, signature)
+        if reused:
+            _ART_CACHE[colors.mode] = (signature, reused)
+            return reused
         art: dict[str, str] = {}
 
         def save(name: str, factory) -> None:
@@ -597,11 +604,49 @@ def _artwork(colors: Colors) -> dict[str, str]:
                 )
         save("check-part", lambda s: _indicator(colors, s, partial=True))
         _ART_CACHE[colors.mode] = (signature, art)
+        _write_stamp(folder, signature, art)
         return art
     except OSError:
         # No writable cache: fall back to the Fusion style's own glyphs.
         _ART_CACHE.pop(colors.mode, None)
         return {}
+
+
+#: The file beside the painted glyphs that says which colours they were
+#: painted in, and what they are called.
+_STAMP = "painted.txt"
+#: Bumped whenever the drawing code changes, so glyphs painted by an older
+#: LinRAR in the very same colours are still repainted once.
+_STAMP_VERSION = "2"
+
+
+def _read_stamp(folder: str, signature: str) -> dict[str, str]:
+    """The glyphs an earlier run painted in these colours, if all still there."""
+    try:
+        with open(os.path.join(folder, _STAMP), encoding="utf-8") as handle:
+            lines = handle.read().split("\n")
+    except OSError:
+        return {}
+    if len(lines) < 3 or lines[0] != _STAMP_VERSION or lines[1] != signature:
+        return {}
+    art: dict[str, str] = {}
+    for name in filter(None, lines[2:]):
+        path = os.path.join(folder, f"{name}.png")
+        if not (os.path.isfile(path)
+                and os.path.isfile(os.path.join(folder, f"{name}@2x.png"))):
+            return {}
+        art[name] = path.replace("\\", "/")
+    return art
+
+
+def _write_stamp(folder: str, signature: str, art: dict[str, str]) -> None:
+    staging = os.path.join(folder, f"{_STAMP}.{os.getpid()}.tmp")
+    try:
+        with open(staging, "w", encoding="utf-8") as handle:
+            handle.write("\n".join([_STAMP_VERSION, signature, *art]) + "\n")
+        os.replace(staging, os.path.join(folder, _STAMP))
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------- stylesheet
@@ -1055,6 +1100,11 @@ QSpinBox:disabled, QAbstractSpinBox:disabled {{
 }}
 QLineEdit:read-only {{
     background: {c.alt_base};
+}}
+/* the address bar describes the archive instead of taking a path while one
+   is open; it must still look like the address bar, not a disabled field */
+QComboBox QLineEdit:read-only {{
+    background: transparent;
 }}
 
 /* ================= progress ================= */

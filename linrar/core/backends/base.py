@@ -32,6 +32,12 @@ def _noop(*_args, **_kwargs) -> None:
     return None
 
 
+def _set_event() -> threading.Event:
+    event = threading.Event()
+    event.set()
+    return event
+
+
 @dataclass
 class TaskContext:
     """Carries progress callbacks and cancellation into a backend operation.
@@ -65,6 +71,9 @@ class TaskContext:
 
     _runner: Optional[ProcessRunner] = field(default=None, repr=False)
     _cancel: threading.Event = field(default_factory=threading.Event, repr=False)
+    #: Clear while the user has the operation paused.  Set again by resuming
+    #: and by cancelling, so a paused job can always be cancelled.
+    _running: threading.Event = field(default_factory=_set_event, repr=False)
 
     # -- progress bookkeeping ----------------------------------------------
     _sizes: dict[str, int] = field(default_factory=dict, repr=False)
@@ -81,18 +90,51 @@ class TaskContext:
         self._runner = runner
         if self._cancel.is_set():
             runner.cancel()
+        elif not self._running.is_set():
+            # Paused between two commands: the next one starts paused too.
+            runner.pause()
 
     def detach(self) -> None:
         self._runner = None
 
     def cancel(self) -> None:
         self._cancel.set()
+        # Let anything waiting on a pause run on, straight into the cancel.
+        self._running.set()
         if self._runner is not None:
             self._runner.cancel()
 
     @property
     def cancelled(self) -> bool:
         return self._cancel.is_set()
+
+    # -- pausing -----------------------------------------------------------
+
+    def pause(self) -> None:
+        """Stop the work where it stands until :meth:`resume`.
+
+        A child process is stopped outright (SIGSTOP), which is immediate and
+        costs nothing; work done in-process waits at its next progress report.
+        """
+        if self._cancel.is_set():
+            return
+        self._running.clear()
+        if self._runner is not None:
+            self._runner.pause()
+
+    def resume(self) -> None:
+        self._running.set()
+        if self._runner is not None:
+            self._runner.resume()
+
+    @property
+    def paused(self) -> bool:
+        return not self._running.is_set()
+
+    def _hold(self) -> None:
+        """Block the in-process worker while the user has it paused."""
+        if not self._running.is_set():
+            self._running.wait()
 
     # -- the plan ----------------------------------------------------------
 
@@ -139,6 +181,7 @@ class TaskContext:
         """A member has begun; bank the previous one and reset the top bar."""
         if not name or name == self._current:
             return
+        self._hold()
         if self._current:
             self._bytes_done += self._current_size
         self._current = name
@@ -150,6 +193,7 @@ class TaskContext:
 
     def advance(self, percent: int) -> None:
         """Report the current member's own percentage."""
+        self._hold()
         percent = max(0, min(100, int(percent)))
         if percent != self._last_percent:
             self._last_percent = percent
@@ -162,6 +206,7 @@ class TaskContext:
         The per-file figure is worked back out of it when the plan makes that
         possible, so the top bar still means what it says.
         """
+        self._hold()
         percent = max(0, min(100, int(percent)))
         self._emit_overall(percent)
         if self.total_bytes > 0 and self._current_size > 0:

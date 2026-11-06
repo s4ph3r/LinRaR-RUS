@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import copy
 import fnmatch
 import getpass
 import os
+import re
 import shlex
 import shutil
 import tempfile
+import threading
 from datetime import datetime
 from typing import Callable, Optional
 
-from PyQt6.QtCore import QSize, Qt, QUrl
+from PyQt6.QtCore import QEventLoop, QObject, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
     QLineEdit,
     QFileDialog,
     QHBoxLayout,
@@ -25,6 +29,7 @@ from PyQt6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QSplitter,
     QToolBar,
     QToolButton,
@@ -56,37 +61,27 @@ from ..core.registry import (
 from ..core.settings import DEFAULT_TOOLBAR, SETTINGS
 from ..core.tasks import Task
 from . import icons, policy, theme
-from .dialogs.archive import ArchiveDialog
+# The dialogs every archive operation can reach are loaded with the window.
+# The rest (the archive and extraction dialogs, the wizard, the customizer,
+# the tool windows) are imported by the command that opens them: together
+# they were a third of LinRAR's start-up, paid on every launch, including the
+# right-click "Extract here" that never opens any of them.
 from .dialogs.conflict import resolve_conflicts
-from .dialogs.convert import ConvertDialog
-from .dialogs.customize import CustomizeDialog
-from .dialogs.dependencies import DependenciesDialog
-from .dialogs.extract import ExtractDialog
-from .dialogs.sfx import SfxDialog, SfxKindDialog
-from .dialogs.tools import (
-    FavoritesDialog,
-    PasswordManagerDialog,
-    ProfileDialog,
-    PropertiesDialog,
-    ReportDialog,
-)
-from .dialogs.wizard import WizardDialog
-from .dialogs.misc import (
-    AboutDialog,
-    BenchmarkDialog,
-    CommentDialog,
-    FindDialog,
-    HelpDialog,
-    InfoDialog,
-    SettingsDialog,
-    ViewerDialog,
-)
 from .dialogs.password import PasswordDialog
 from .dialogs.problem import ProblemDialog
 from .dialogs.progress import ProgressDialog
 from . import filelist
 from .filelist import FileBrowser, FileListModel, ListingItem
 from .foldertree import FolderTree
+
+#: How long a job may run before it gets a progress window, in milliseconds.
+#: Viewing a small member, renaming, deleting from a small archive: a window
+#: that flashes up for a twentieth of a second and vanishes is noise, and it
+#: steals focus from the window the user is working in.
+QUIET_START_MS = 350
+
+#: How long reading an archive may take before a "Reading..." box appears.
+READING_NOTICE_MS = 600
 
 #: Everything the toolbar can hold: key, action attribute, short caption.
 #: The Customize dialog offers exactly this list, in this order.
@@ -155,12 +150,21 @@ _SELECTION_MEMORY = 200
 class MainWindow(QMainWindow):
     """The application shell: a disk browser that turns into an archive browser."""
 
-    def __init__(self) -> None:
+    def __init__(self, headless: bool = False) -> None:
         super().__init__()
         self.setWindowTitle("LinRAR")
         self.setWindowIcon(icons.icon("app"))
         self.resize(940, 620)
         self.setAcceptDrops(True)
+
+        #: True while LinRAR is carrying out a right-click action from the
+        #: file manager.  The window is never shown then, exactly as WinRAR's
+        #: "Extract here" puts up a progress box and nothing else: the job's
+        #: own dialogs are all there is on screen, and LinRAR exits when the
+        #: job is done.  Anything that genuinely needs the browser (the user
+        #: picks "Go to folder" in an error report, say) brings it up; see
+        #: :meth:`_leave_headless`.
+        self.headless = headless
 
         # -- state --
         self.current_folder: str = SETTINGS.get("places/last_folder")
@@ -185,6 +189,16 @@ class MainWindow(QMainWindow):
         #: The disk tree is built once and revealed thereafter; rebuilding it
         #: on every folder change would collapse everything the user opened.
         self._tree_ready = False
+        #: Nesting depth of :meth:`_busy`: while a listing is being read on a
+        #: worker the event loop keeps running, and anything that would
+        #: re-read the screen underneath it waits for the read to finish.
+        self._busy_depth = 0
+        #: The open archive's folders, built once per listing; see
+        #: :class:`_ArchiveIndex`.
+        self._archive_index: Optional[_ArchiveIndex] = None
+        #: Totals for the listing on screen, worked out once per listing
+        #: rather than on every change of selection.
+        self._listing_totals = ""
 
         # The body must exist before the menus: the file-list and column menus
         # are built from the live view.
@@ -203,7 +217,8 @@ class MainWindow(QMainWindow):
         if splitter_state:
             self.splitter.restoreState(splitter_state)
 
-        self.navigate_to(self.current_folder)
+        if not headless:
+            self.navigate_to(self.current_folder)
         # Every saved appearance choice is applied on the way in.
         self.apply_layout()
         self.apply_view_options()
@@ -261,6 +276,11 @@ class MainWindow(QMainWindow):
         )
         self.act_delete = self._act(
             "&Delete files", "delete", "Del", self.cmd_delete,
+            "Delete the selection (files on disk go to the Trash)",
+        )
+        self.act_delete_permanent = self._act(
+            "Delete permanentl&y", "", "Shift+Del", self.cmd_delete_permanently,
+            "Delete the selected files without using the Trash",
         )
         self.act_rename = self._act("Rena&me file", "", "F2", self.cmd_rename)
         self.act_find = self._act(
@@ -553,6 +573,7 @@ class MainWindow(QMainWindow):
             self.act_view,
             self.act_save_as,
             self.act_delete,
+            self.act_delete_permanent,
             self.act_rename,
         ):
             commands.addAction(action)
@@ -938,6 +959,8 @@ class MainWindow(QMainWindow):
         folder = os.path.abspath(os.path.expanduser(folder))
         if not (os.path.isdir(folder) and os.access(folder, os.R_OK | os.X_OK)):
             return self._report_folder_problem(folder)
+        # Asked to show a folder: that needs the browser, whatever started us.
+        self._leave_headless()
 
         if record and not self.in_archive and self.current_folder != folder:
             self._remember_cursor()
@@ -948,6 +971,7 @@ class MainWindow(QMainWindow):
         was_archive = self.in_archive
         self.archive_path = None
         self.archive_info = None
+        self._archive_index = None
         self.archive_folder = ""
         self.password = None
         self._filter = None
@@ -970,6 +994,52 @@ class MainWindow(QMainWindow):
         self._update_path_combo(folder)
         self._update_actions()
         return True
+
+    # -- running without the window ----------------------------------------
+
+    def set_working_folder(self, folder: str) -> None:
+        """Where new archives go by default, without listing anything.
+
+        What a headless "Add to archive" needs from the folder it was started
+        in; :meth:`navigate_to` would read and draw a listing nobody sees.
+        """
+        folder = os.path.abspath(os.path.expanduser(folder))
+        if os.path.isdir(folder):
+            self.current_folder = folder
+
+    def _leave_headless(self) -> None:
+        """Bring the browser up after all, for an action that needs it.
+
+        A right-click job runs without the window, but its error reports offer
+        things like "Go to folder" and "Open volume 1", and choosing one of
+        those is asking for the browser.  It comes up on the folder the job
+        was started from, and LinRAR then stays open like any other session.
+        """
+        if not self.headless:
+            return
+        self.headless = False
+        self._tree_ready = False
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def has_running_tasks(self) -> bool:
+        return any(
+            task is not None and task.isRunning()
+            for task in [self._task, *self._background_tasks]
+        )
+
+    def finish_headless(self) -> None:
+        """Tidy up after a right-click job, without the window's own close.
+
+        :meth:`closeEvent` saves the window's size and its column widths; a
+        window that was never on screen must not overwrite those with the
+        state of one nobody laid out.
+        """
+        SETTINGS.sync()
+        for path in self._temp_dirs:
+            shutil.rmtree(path, ignore_errors=True)
+        self._temp_dirs.clear()
 
     def go_back(self) -> None:
         """Return to the previous place, the way a file manager does."""
@@ -1094,7 +1164,10 @@ class MainWindow(QMainWindow):
         stored = _StoredPasswords(path) if password is None else _StoredPasswords()
         while True:
             try:
-                info = self._busy(backend.read_info, path, attempt_password)
+                info = self._busy(
+                    backend.read_info, path, attempt_password,
+                    notice=f"Reading {os.path.basename(path)}...",
+                )
                 break
             except PasswordRequired:
                 nxt = stored.next_after(attempt_password)
@@ -1155,6 +1228,8 @@ class MainWindow(QMainWindow):
         if result is None:
             return False
         _backend, info, attempt_password, path = result
+        # Opening an archive to look inside it needs the browser.
+        self._leave_headless()
 
         # Stepping into an archive is a navigation too: Back leaves it again.
         if record and not self.in_archive and self.current_folder:
@@ -1168,6 +1243,7 @@ class MainWindow(QMainWindow):
         self.archive_folder = ""
         self.password = attempt_password
         self._filter = None
+        self._archive_index = _ArchiveIndex(info)
 
         self._populate_archive()
         self.setWindowTitle(f"{os.path.basename(path)} - LinRAR")
@@ -1177,11 +1253,9 @@ class MainWindow(QMainWindow):
             self._show_comment_pane(True)
             self.act_show_comment.setChecked(True)
 
-        folders = sorted(
-            {e.name for e in info.entries if e.is_dir}
-            | {e.parent for e in info.entries if e.parent}
+        self.tree.show_archive(
+            os.path.basename(path), children=self._archive_index.subfolders
         )
-        self.tree.show_archive(os.path.basename(path), [f for f in folders if f])
         SETTINGS.push_recent(path)
         self._rebuild_recent()
         self._update_path_combo(path)
@@ -1235,6 +1309,13 @@ class MainWindow(QMainWindow):
 
     def refresh(self) -> None:
         """Re-read what is on screen, and drop any find filter (F5)."""
+        if self.headless:
+            return
+        if self._busy_depth:
+            # A listing is being read right now; re-reading underneath it
+            # would open the same archive twice at once.  Try again after.
+            QTimer.singleShot(250, self.refresh)
+            return
         filtered = self._filter is not None
         self._filter = None
         if self.in_archive:
@@ -1264,6 +1345,9 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _populate_filesystem(self, select: str = "") -> None:
+        if self.headless:
+            # Nobody is looking: a right-click job must not pay for a listing.
+            return
         items: list[ListingItem] = []
         parent = os.path.dirname(self.current_folder.rstrip("/"))
         if parent and parent != self.current_folder:
@@ -1301,6 +1385,7 @@ class MainWindow(QMainWindow):
 
         self.model.set_items(items, archive_mode=False)
         self.list_view.configure_columns(archive_mode=False)
+        self._listing_changed()
         self._select_named(select)
         self._update_status()
         if unreadable is not None:
@@ -1331,84 +1416,52 @@ class MainWindow(QMainWindow):
         if info is None:
             return
 
-        items: list[ListingItem] = []
-        items.append(
+        index = self._archive_index
+        if index is None or index.info is not info:
+            index = self._archive_index = _ArchiveIndex(info)
+
+        items: list[ListingItem] = [
             ListingItem(name="..", path="", is_dir=True, is_parent=True)
-        )
-
-        folder = self.archive_folder
-        seen_dirs: set[str] = set()
-
-        for entry in info.entries:
-            name = entry.name
-            if folder:
-                if not name.startswith(folder + "/"):
-                    continue
-                remainder = name[len(folder) + 1 :]
-            else:
-                remainder = name
-            if not remainder:
-                continue
-
-            if "/" in remainder:
-                # A deeper path implies a folder at this level.
-                child = remainder.split("/", 1)[0]
-                full = f"{folder}/{child}" if folder else child
-                if full in seen_dirs:
-                    continue
-                seen_dirs.add(full)
-                items.append(
-                    ListingItem(name=child, path=full, is_dir=True, mtime=entry.mtime)
-                )
-                continue
-
-            if entry.is_dir:
-                if name in seen_dirs:
-                    continue
-                seen_dirs.add(name)
-                items.append(
-                    ListingItem(
-                        name=remainder,
-                        path=name,
-                        is_dir=True,
-                        mtime=entry.mtime,
-                        entry=entry,
-                    )
-                )
-                continue
-
-            items.append(
-                ListingItem(
-                    name=remainder,
-                    path=name,
-                    is_dir=False,
-                    size=entry.size,
-                    packed=entry.packed_size,
-                    mtime=entry.mtime,
-                    crc=entry.crc,
-                    encrypted=entry.encrypted,
-                    is_link=entry.is_link,
-                    entry=entry,
-                )
-            )
+        ]
+        items.extend(index.items_in(self.archive_folder))
 
         if self._filter:
             items = [i for i in items if i.is_parent or self._filter(i)]
 
         self.model.set_items(items, archive_mode=True)
         self.list_view.configure_columns(archive_mode=True)
+        self._listing_changed()
         self._select_named(select)
         self._update_status()
 
     def _update_path_combo(self, path: str) -> None:
         self.path_combo.blockSignals(True)
         self.path_combo.clear()
+        edit = self.path_combo.lineEdit()
         if self.in_archive:
-            display = path
+            # What WinRAR's address bar says inside an archive: where in it
+            # the listing is, what kind of archive it is and what it holds.
+            # The full path is one hover away.
+            display = os.path.basename(path)
             if self.archive_folder:
-                display = f"{path}\\{self.archive_folder.replace('/', chr(92))}"
+                display += "\\" + self.archive_folder.replace("/", "\\")
+            index = self._archive_index
+            info = self.archive_info
+            if info is not None:
+                kind = _FORMAT_WORDS.get(info.format, info.format.label)
+                display += f" - {kind} archive"
+                if index is not None:
+                    display += f", unpacked size {format_size(index.unpacked)} bytes"
             self.path_combo.addItem(icons.icon("archive-small"), display)
+            self.path_combo.setItemData(0, path, Qt.ItemDataRole.ToolTipRole)
+            self.path_combo.setToolTip(path)
+            if edit is not None:
+                # A description, not a path: typing into it led nowhere.
+                edit.setReadOnly(True)
         else:
+            self.path_combo.setToolTip("")
+            if edit is not None:
+                edit.setReadOnly(False)
             self.path_combo.addItem(icons.icon("folder"), path)
             for entry in SETTINGS.history():
                 if entry != path and os.path.isdir(entry):
@@ -1417,31 +1470,33 @@ class MainWindow(QMainWindow):
         self.path_combo.blockSignals(False)
 
     def _update_status(self) -> None:
-        selected = self.list_view.selected_items()
-        if len(selected) == 1 and not selected[0].is_dir:
-            # One file: name what it is, which is more use than counting to one.
-            item = selected[0]
-            self.selection_label.setText(
-                f"{item.type_name}, {format_size(item.size)} bytes"
-            )
-        elif selected:
-            files = [i for i in selected if not i.is_dir]
-            total = sum(i.size for i in files)
-            self.selection_label.setText(
-                f"{len(selected)} selected  "
-                f"{format_size(total)} bytes in {len(files)} file(s)"
-            )
-        else:
-            self.selection_label.setText("")
+        """WinRAR's left-hand pane: what is selected.  Runs on every click.
 
-        items = [i for i in self.model.items if not i.is_parent]
-        files = [i for i in items if not i.is_dir]
-        total = sum(i.size for i in files)
-        folders = len(items) - len(files)
-        self.total_label.setText(
-            f"Total {format_size(total)} bytes in {len(files)} file(s)"
-            + (f", {folders} folder(s)" if folders else "")
+        Only the selection is counted here.  The listing's own totals and the
+        free space cannot change when the selection does, and used to be
+        worked out again on every arrow-key press: a full pass over the
+        listing and a filesystem query, per keystroke.
+        """
+        self.selection_label.setText(
+            _describe_selection(self.list_view.selected_items())
         )
+        if not self._listing_totals:
+            self._listing_changed()
+
+    def _listing_changed(self) -> None:
+        """The right-hand panes, once per listing: totals and free space."""
+        files = folders = 0
+        total = 0
+        for item in self.model.items:
+            if item.is_parent:
+                continue
+            if item.is_dir:
+                folders += 1
+            else:
+                files += 1
+                total += item.size
+        self._listing_totals = _describe_totals(folders, files, total)
+        self.total_label.setText(self._listing_totals)
         self._update_free_space()
 
     def _update_free_space(self) -> None:
@@ -1486,8 +1541,9 @@ class MainWindow(QMainWindow):
         self.act_report.setEnabled(in_archive)
         self.act_recovery_volumes.setEnabled(in_archive)
         self.act_new_folder.setEnabled(not in_archive)
+        self.act_delete_permanent.setEnabled(not in_archive)
         self.act_cut.setEnabled(not in_archive)
-        self.act_paste.setEnabled(not in_archive)
+        self.act_paste.setEnabled(not in_archive or writable)
 
         # A greyed-out Back is the only honest way to say there is nowhere to
         # go back to; the tooltip names where each one leads.
@@ -1547,6 +1603,8 @@ class MainWindow(QMainWindow):
             self.navigate_to(path)
 
     def _on_path_entered(self) -> None:
+        if self.in_archive:
+            return
         text = self.path_combo.currentText().strip()
         if not text:
             return
@@ -1675,7 +1733,10 @@ class MainWindow(QMainWindow):
             overwrite_mode=OverwriteMode.OVERWRITE,
         )
         try:
-            self._busy(backend.extract, self.archive_path, options)
+            self._busy(
+                backend.extract, self.archive_path, options,
+                notice="Unpacking the selected files...",
+            )
         except OperationError as exc:
             shutil.rmtree(workdir, ignore_errors=True)
             if workdir in self._temp_dirs:
@@ -1746,6 +1807,12 @@ class MainWindow(QMainWindow):
             return
         event.acceptProposedAction()
 
+        if self.in_archive:
+            # Dropped onto an open archive: WinRAR adds them to it.  Opening
+            # a new-archive dialog aimed at some other folder, as this used
+            # to, was never what dropping onto an archive meant.
+            self._add_into_open_archive(paths)
+            return
         if len(paths) == 1 and os.path.isdir(paths[0]):
             self.navigate_to(paths[0])
             return
@@ -1753,6 +1820,35 @@ class MainWindow(QMainWindow):
             self.open_archive(paths[0])
             return
         self.cmd_add(paths)
+
+    def _add_into_open_archive(self, paths: list[str]) -> bool:
+        """Add files from disk to the archive on screen, after asking."""
+        archive = self.archive_path
+        if not archive or not paths:
+            return False
+        if self.archive_info is not None and self.archive_info.locked:
+            QMessageBox.information(
+                self, "LinRAR",
+                f"{os.path.basename(archive)} is locked, so nothing more can be "
+                "added to it.",
+            )
+            return False
+        names = ", ".join(os.path.basename(p.rstrip("/")) for p in paths[:3])
+        more = f" and {len(paths) - 3} more" if len(paths) > 3 else ""
+        where = (
+            "\n\nThey are added at the top level of the archive, not inside "
+            f"{self.archive_folder}." if self.archive_folder else ""
+        )
+        reply = QMessageBox.question(
+            self,
+            "Add to archive",
+            f"Add {names}{more} to {os.path.basename(archive)}?{where}",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return False
+        return self._add_to_existing(archive, paths)
 
     # ------------------------------------------------------------------
     # task helper
@@ -1785,13 +1881,20 @@ class MainWindow(QMainWindow):
             # would leave the overall bar pinned at zero.
             task.ctx.plan(plan, total_bytes)
         self._task = task
-        dialog = ProgressDialog(self, task, title, total_bytes)
-        if ratio_path:
-            dialog.watch_ratio(ratio_path)
-        dialog.exec()
-        if dialog.backgrounded and task.isRunning():
-            self._adopt_background_task(task, title)
-            return None, None, None
+
+        # The job starts at once, and gets a window only if it is still
+        # running a moment later.  The wait keeps painting but holds back
+        # clicks and keys, which are delivered afterwards rather than lost.
+        if not self._finished_quietly(task):
+            dialog = ProgressDialog(
+                self, task, title, total_bytes, compact=self.headless
+            )
+            if ratio_path:
+                dialog.watch_ratio(ratio_path)
+            dialog.exec()
+            if dialog.backgrounded and task.isRunning():
+                self._adopt_background_task(task, title)
+                return None, None, None
         if not task.wait(5000):
             # The worker outlived the window: a child process that ignored the
             # cancel, or a very long final flush.  Reporting success here (as
@@ -1803,6 +1906,37 @@ class MainWindow(QMainWindow):
         if task.error is not None:
             return False, None, task.error
         return True, task.result, None
+
+    def _finished_quietly(self, task: Task) -> bool:
+        """Start *task* and give it :data:`QUIET_START_MS` to be done.
+
+        True when it finished inside that time, in which case no progress
+        window is needed at all.  False when it is still going: the caller
+        hands it, already running, to a :class:`ProgressDialog`.
+        """
+        loop = QEventLoop()
+        task.finished.connect(loop.quit)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            task.start()
+            # Owned by the loop, so it dies with it rather than firing later
+            # into an event loop that no longer exists.
+            grace = QTimer(loop)
+            grace.setSingleShot(True)
+            grace.timeout.connect(loop.quit)
+            grace.start(QUIET_START_MS)
+            if not task.done:
+                loop.exec(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+        finally:
+            QApplication.restoreOverrideCursor()
+            try:
+                task.finished.disconnect(loop.quit)
+            except TypeError:
+                pass
+        if task.done:
+            task.wait()
+            return True
+        return False
 
     def _adopt_background_task(self, task: Task, title: str) -> None:
         """Keep a backgrounded task alive and report its completion later."""
@@ -1833,6 +1967,11 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(
                 self, "LinRAR", f"{title} failed.\n\n{error.message}"
             )
+        if self.headless and not self.has_running_tasks():
+            # A right-click job that outlived its window is over now, and
+            # with it the reason this process was started.
+            self.finish_headless()
+            QApplication.quit()
 
     def _run_with_password(
         self,
@@ -1886,17 +2025,67 @@ class MainWindow(QMainWindow):
 
     # -- explaining a file that would not open ----------------------------
 
-    def _busy(self, work: Callable, *args):
-        """Run a short blocking call with the wait cursor showing.
+    def _busy(self, work: Callable, *args, notice: str = ""):
+        """Run a blocking call on a worker thread and wait for its answer.
 
         Listing an archive happens before there is a progress window to put it
-        in, and on a large one it is long enough to look like a freeze.
+        in.  It used to run right here on the GUI thread, and on a large
+        archive the window stopped painting for seconds at a time (the
+        desktop's "LinRAR is not responding" was the only feedback).  Now the
+        event loop keeps going while the worker reads, so the window repaints
+        and the desktop sees it alive; clicks and keys are held back until the
+        answer is in, so nothing can be started underneath the read.  When it
+        takes longer than :data:`READING_NOTICE_MS`, a small box says what is
+        happening, which is all a right-click job has to show for itself.
+
+        Returns what *work* returned, or raises what it raised.
         """
+        outcome: dict = {}
+        signal = _Signal()
+        loop = QEventLoop()
+        signal.fired.connect(loop.quit)
+
+        def run() -> None:
+            try:
+                outcome["value"] = work(*args)
+            except BaseException as exc:  # noqa: BLE001 - re-raised below
+                outcome["error"] = exc
+            finally:
+                signal.fired.emit()
+
+        notice_box: list = []
+
+        def show_notice() -> None:
+            if "value" in outcome or "error" in outcome:
+                return
+            box = _ReadingNotice(
+                None if self.headless or not self.isVisible() else self,
+                notice or "Reading the archive...",
+            )
+            box.show()
+            notice_box.append(box)
+
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self._busy_depth += 1
+        worker = threading.Thread(target=run, name="linrar-busy", daemon=True)
         try:
-            return work(*args)
+            timer = QTimer(loop)
+            timer.setSingleShot(True)
+            timer.timeout.connect(show_notice)
+            timer.start(READING_NOTICE_MS)
+            worker.start()
+            while worker.is_alive() and not outcome:
+                loop.exec(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+            worker.join()
         finally:
+            self._busy_depth -= 1
+            for box in notice_box:
+                box.close()
+                box.deleteLater()
             QApplication.restoreOverrideCursor()
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome.get("value")
 
     def report_path(
         self, path: str, error: Optional[BaseException] = None
@@ -1960,6 +2149,8 @@ class MainWindow(QMainWindow):
 
     def _view_disk_file(self, path: str, limit: int = 32 * 1024 * 1024) -> None:
         """Show a file from disk in LinRAR's own viewer."""
+        from .dialogs.misc import ViewerDialog
+
         try:
             with open(path, "rb") as handle:
                 data = handle.read(limit)
@@ -1985,8 +2176,10 @@ class MainWindow(QMainWindow):
     # commands
     # ------------------------------------------------------------------
 
-    def cmd_add(self, paths: Optional[list[str]] = None) -> None:
-        """Add files to a new or existing archive."""
+    def cmd_add(self, paths: Optional[list[str]] = None) -> bool:
+        """Add files to a new or existing archive.  True once it is made."""
+        from .dialogs.archive import ArchiveDialog
+
         if isinstance(paths, bool) or paths is None:
             if self.in_archive:
                 QMessageBox.information(
@@ -1995,7 +2188,7 @@ class MainWindow(QMainWindow):
                     "Close the archive first, then select the files you want "
                     "to add.",
                 )
-                return
+                return False
             selected = self.list_view.selected_items()
             paths = [i.path for i in selected]
             if not paths:
@@ -2003,7 +2196,7 @@ class MainWindow(QMainWindow):
                     self, "Select files to add", self.current_folder
                 )
             if not paths:
-                return
+                return False
 
         # Store paths relative to the folder that actually contains the
         # selection; the browser folder is wrong for files picked elsewhere
@@ -2032,7 +2225,7 @@ class MainWindow(QMainWindow):
             dialog.apply_profile(profile)
         self._pending_profile = None
         if dialog.exec() != ArchiveDialog.DialogCode.Accepted:
-            return
+            return False
 
         options = dialog.options()
         files = dialog.selected_files()
@@ -2040,15 +2233,16 @@ class MainWindow(QMainWindow):
             backend = REGISTRY.for_format(options.format)
         except OperationError as exc:
             QMessageBox.warning(self, "LinRAR", exc.message)
-            return
+            return False
 
-        plan = _size_plan(files)
+        # Walking a big folder tree for sizes takes a while: on a worker, so
+        # the window keeps painting and a right-click job shows it is busy.
+        plan = self._busy(_size_plan, files, notice="Counting the files to add...")
         total = sum(plan.values())
         if options.sfx_format == sfx.APPIMAGE:
-            self._create_appimage(
+            return self._create_appimage(
                 backend, files, options, dialog.sfx_options(), plan
             )
-            return
 
         def work(ctx: TaskContext):
             backend.create(files, options, ctx)
@@ -2065,13 +2259,14 @@ class MainWindow(QMainWindow):
         if not ok:
             if error is not None:
                 self._report(error)
-            return
+            return False
         if not self.in_archive:
             self._populate_filesystem(os.path.basename(options.archive_path))
         # The backend may have adjusted the name (SFX archives become .sfx).
         self.statusBar().showMessage(
             f"Created {os.path.basename(options.archive_path)}", 5000
         )
+        return True
 
     def _create_appimage(
         self,
@@ -2080,7 +2275,7 @@ class MainWindow(QMainWindow):
         options: CompressOptions,
         sfx_options,
         plan: Optional[dict] = None,
-    ) -> None:
+    ) -> bool:
         """Compress, then wrap the result into a self-extracting AppImage.
 
         An AppImage carries a whole RAR archive inside it, so the archive is
@@ -2089,7 +2284,7 @@ class MainWindow(QMainWindow):
         """
         target = options.archive_path
         if not self._confirm_appimage_runtime():
-            return
+            return False
         if plan is None:
             plan = _size_plan(files)
 
@@ -2116,16 +2311,22 @@ class MainWindow(QMainWindow):
             len(plan),
             plan=plan,
         )
+        if ok is None:
+            # Carrying on in the background, still reading the archive it
+            # just built in the staging folder: that folder is tidied up when
+            # LinRAR exits, not now from underneath the job.
+            return False
         shutil.rmtree(staging, ignore_errors=True)
         if staging in self._temp_dirs:
             self._temp_dirs.remove(staging)
         if not ok:
             if error is not None:
                 self._report(error)
-            return
+            return False
         if not self.in_archive:
             self._populate_filesystem(os.path.basename(str(result or target)))
         self._appimage_created(str(result or target))
+        return True
 
     def _confirm_appimage_runtime(self) -> bool:
         """Ask about the one-off runtime download, on the GUI thread.
@@ -2198,44 +2399,107 @@ class MainWindow(QMainWindow):
 
     # -- entry points for the file manager's right-click menu --------------
 
-    def extract_paths(self, paths: list[str], ask_options: bool) -> None:
+    def extract_paths(self, paths: list[str], ask_options: bool) -> int:
         """Unpack each archive in *paths*, one after the other.
 
         The window is left exactly as it was.  WinRAR's *Extract here* never
         navigates anywhere, it puts a progress box on screen and gets on with
         it, and opening each archive in the browser first was both slower and
         a surprise, since it left the user somewhere they did not ask to be.
+
+        Several archives with *ask_options* get one Extract dialog for all of
+        them, as in WinRAR, rather than one per archive.  Returns how many of
+        *paths* were dealt with successfully (every part of a split set counts
+        once the set is unpacked).
         """
+        groups = _volume_groups(paths)
+        preset = None
+        if ask_options and len(groups) > 1:
+            preset = self._ask_extract_options(list(groups))
+            if preset is None:
+                return 0
         done = 0
-        for path in paths:
-            if self.extract_archive(path, ask_options):
-                done += 1
+        for first, members in groups.items():
+            if self.extract_archive(first, ask_options, preset=preset):
+                done += len(members)
         if paths and not self.in_archive:
             # New files may have appeared in the folder on screen.
             self._populate_filesystem(self._current_name())
-        if done and len(paths) > 1:
+        if done and len(groups) > 1:
             self.statusBar().showMessage(
-                f"Extracted {done} of {len(paths)} archives", 6000
+                f"Extracted {min(done, len(paths))} of {len(paths)} archives", 6000
             )
+        return done
 
-    def extract_archive(self, path: str, ask_options: bool) -> bool:
+    def extract_archive(
+        self, path: str, ask_options: bool, preset: Optional[ExtractOptions] = None
+    ) -> bool:
         """Extract one whole archive without opening it in the window."""
         result = self.read_archive(path)
         if result is None:
             return False
         backend, info, password, path = result
-        return self._extract_from(backend, info, path, password, [], ask_options)
+        return self._extract_from(
+            backend, info, path, password, [], ask_options, preset=preset
+        )
 
-    def test_paths(self, paths: list[str]) -> None:
-        """Check each archive, again without opening any of them."""
-        for path in paths:
-            result = self.read_archive(path)
+    def test_paths(self, paths: list[str]) -> int:
+        """Check each archive, again without opening any of them.
+
+        Returns how many of *paths* passed.  A split set is tested once, not
+        once per part the user happened to select.
+        """
+        groups = _volume_groups(paths)
+        several = len(groups) > 1
+        passed = 0
+        good: list[str] = []
+        bad: list[str] = []
+        for first, members in groups.items():
+            result = self.read_archive(first)
             if result is None:
+                bad.append(os.path.basename(first))
                 continue
             backend, info, password, path = result
-            self._test_archive(backend, info, path, password)
+            if self._test_archive(backend, info, path, password, announce=not several):
+                passed += len(members)
+                good.append(os.path.basename(path))
+            else:
+                bad.append(os.path.basename(path))
+        if several and (good or bad):
+            # One summary for the lot, rather than a box per archive.
+            lines = [f"{name}: OK" for name in good] + [
+                f"{name}: errors found or not tested" for name in bad
+            ]
+            text = "\n".join(lines[:30])
+            if len(lines) > 30:
+                text += f"\n... and {len(lines) - 30} more"
+            heading = (
+                f"All {len(good)} archives tested successfully. No errors found."
+                if not bad else
+                f"{len(good)} of {len(good) + len(bad)} archives passed."
+            )
+            box = QMessageBox.information if not bad else QMessageBox.warning
+            box(self, "Test results", f"{heading}\n\n{text}")
+        return passed
 
-    def _extract(self, ask_options: bool) -> None:
+    def _ask_extract_options(self, archives: list[str]) -> Optional[ExtractOptions]:
+        """One Extract dialog for several archives at once."""
+        from .dialogs.extract import ExtractDialog
+
+        folder = os.path.dirname(archives[0])
+        dialog = ExtractDialog(
+            self,
+            archive_name=f"{len(archives)} archives",
+            destination=folder,
+        )
+        # Several archives unpacked into one folder would mix their contents;
+        # a folder each is what anyone selecting several of them wants.
+        dialog.subfolders_check.setChecked(True)
+        if dialog.exec() != ExtractDialog.DialogCode.Accepted:
+            return None
+        return dialog.options()
+
+    def _extract(self, ask_options: bool, destination: str = "") -> None:
         """Extract from the archive open in the window, honouring the selection."""
         info = self.archive_info
         backend = self._backend_for_open_archive()
@@ -2243,7 +2507,8 @@ class MainWindow(QMainWindow):
             return
         members = self._expand_selection(self.list_view.selected_items())
         self._extract_from(
-            backend, info, self.archive_path, self.password, members, ask_options
+            backend, info, self.archive_path, self.password, members, ask_options,
+            destination=destination,
         )
 
     def _extract_from(
@@ -2254,23 +2519,45 @@ class MainWindow(QMainWindow):
         password: Optional[str],
         members: list[str],
         ask_options: bool,
+        preset: Optional[ExtractOptions] = None,
+        destination: str = "",
     ) -> bool:
-        """The one extraction path, whether or not the archive is on screen."""
-        default_dir = os.path.dirname(archive_path)
+        """The one extraction path, whether or not the archive is on screen.
 
-        if ask_options:
+        *preset* is the answer one Extract dialog gave for several archives;
+        *destination* is where the dialog should start (the wizard's choice).
+        Otherwise the dialog proposes what WinRAR proposes: a folder named
+        after the archive, beside it.  It used to start in whatever folder
+        the previous extraction went to, so a right-click "Extract to..." in
+        Downloads offered to unpack into last week's project folder.
+        """
+        from .dialogs.extract import ExtractDialog
+
+        default_dir = os.path.dirname(archive_path)
+        stem = _archive_stem(archive_path)
+
+        if preset is not None:
+            options = copy.copy(preset)
+            options.members = list(members)
+            options.password = password if password is not None else preset.password
+            if preset.extract_to_subfolders:
+                options.destination = os.path.join(preset.destination, stem)
+        elif ask_options:
             dialog = ExtractDialog(
                 self,
                 archive_name=archive_path,
-                destination=SETTINGS.get("places/extract_folder") or default_dir,
+                destination=destination or os.path.join(default_dir, stem),
                 members=members,
                 password=password,
             )
             if dialog.exec() != ExtractDialog.DialogCode.Accepted:
                 return False
             options = dialog.options()
-            if dialog.extract_to_subfolders:
-                stem = _archive_stem(archive_path)
+            # The proposed folder is already named after the archive; adding
+            # the name again would unpack into foo/foo.
+            if dialog.extract_to_subfolders and (
+                os.path.basename(options.destination.rstrip("/")) != stem
+            ):
                 options.destination = os.path.join(options.destination, stem)
         else:
             options = ExtractOptions(
@@ -2508,7 +2795,14 @@ class MainWindow(QMainWindow):
         info: ArchiveInfo,
         archive_path: str,
         password: Optional[str],
+        announce: bool = True,
     ) -> bool:
+        # The password that just opened the listing is the one to test with;
+        # the attempts below start from self.password, and leaving that unset
+        # asked for a password the user had typed a moment earlier.
+        if password is not None:
+            self.password = password
+
         def make_work(password_attempt: Optional[str]):
             def work(ctx: TaskContext):
                 backend.test(archive_path, password_attempt, ctx)
@@ -2525,16 +2819,18 @@ class MainWindow(QMainWindow):
             plan=plan,
             archive_path=archive_path,
         )
-        if ok:
+        if ok and announce:
             QMessageBox.information(
                 self,
-                "LinRAR",
+                "Test results",
                 f"{os.path.basename(archive_path)}\n\n"
                 f"All {len(plan)} file(s) tested successfully. No errors found.",
             )
         return ok
 
     def cmd_view(self) -> None:
+        from .dialogs.misc import ViewerDialog
+
         selected = [i for i in self.list_view.selected_items() if not i.is_dir]
         if not selected:
             QMessageBox.information(self, "LinRAR", "Select a file to view.")
@@ -2599,7 +2895,9 @@ class MainWindow(QMainWindow):
         if viewer.open_as_archive:
             self.open_archive(extracted)
 
-    def cmd_delete(self) -> None:
+    def cmd_delete(self, permanent: bool = False) -> None:
+        # Connected to a QAction, whose first argument is the check state.
+        permanent = permanent is True
         selected = self.list_view.selected_items()
         if not selected:
             return
@@ -2634,33 +2932,111 @@ class MainWindow(QMainWindow):
                 self.refresh()
             return
 
+        self._delete_from_disk(selected, permanent=permanent)
+
+    def cmd_delete_permanently(self) -> None:
+        """Shift+Del: delete without the trash, as in WinRAR and every desktop."""
+        self.cmd_delete(permanent=True)
+
+    def _delete_from_disk(self, selected: list[ListingItem], permanent: bool) -> None:
+        """Send files to the trash, or (Shift+Del) delete them outright.
+
+        Delete used to remove everything permanently, folders and all, with
+        nothing to get back from; WinRAR's Delete has always meant the
+        Recycle Bin.  Where the trash cannot take something (a filesystem
+        with no trash folder, say) LinRAR asks before deleting it for good
+        rather than doing so silently.  The work runs as a task, so removing
+        a large folder tree no longer freezes the window while it happens.
+        """
         names = ", ".join(i.name for i in selected[:3])
         more = f" and {len(selected) - 3} more" if len(selected) > 3 else ""
+        if permanent:
+            question = (
+                f"Permanently delete {names}{more}?\n\nThis cannot be undone."
+            )
+        else:
+            question = f"Move {names}{more} to the Trash?"
         reply = QMessageBox.question(
             self,
             "Delete",
-            f"Permanently delete {names}{more}?\n\nThis cannot be undone.",
+            question,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes if not permanent
+            else QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
-        errors = []
-        for item in selected:
-            try:
-                if item.is_dir and not item.is_link:
-                    shutil.rmtree(item.path)
-                else:
-                    os.unlink(item.path)
-            except OSError as exc:
-                errors.append(f"{item.name}: {exc}")
+
+        targets = [(item.name, item.path, item.is_dir and not item.is_link)
+                   for item in selected]
+
+        def work(ctx: TaskContext):
+            refused: list[tuple[str, str, bool]] = []
+            errors: list[str] = []
+            for index, (name, path, tree) in enumerate(targets, start=1):
+                if ctx.cancelled:
+                    break
+                ctx.on_file(name)
+                ctx.on_total(int(index * 100 / len(targets)))
+                if not permanent:
+                    if _move_to_trash(path):
+                        continue
+                    refused.append((name, path, tree))
+                    continue
+                try:
+                    if tree:
+                        shutil.rmtree(path)
+                    else:
+                        os.unlink(path)
+                except OSError as exc:
+                    errors.append(f"{name}: {exc.strerror or exc}")
+            return refused, errors
+
+        ok, result, error = self._run_task(
+            work, "Deleting files" if permanent else "Moving to the Trash",
+            total_items=len(targets),
+        )
+        if ok is None:
+            return
+        if not ok:
+            if error is not None:
+                self._report(error)
+            result = ([], [])
+        refused, errors = result or ([], [])
+        if refused:
+            listed = "\n".join(name for name, _p, _t in refused[:8])
+            if len(refused) > 8:
+                listed += f"\n... and {len(refused) - 8} more"
+            reply = QMessageBox.question(
+                self,
+                "Delete",
+                "These could not be moved to the Trash (the disk they are on "
+                f"may not have one):\n\n{listed}\n\nDelete them permanently "
+                "instead? This cannot be undone.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply == QMessageBox.StandardButton.Yes:
+                for name, path, tree in refused:
+                    try:
+                        if tree:
+                            shutil.rmtree(path)
+                        else:
+                            os.unlink(path)
+                    except OSError as exc:
+                        errors.append(f"{name}: {exc.strerror or exc}")
         if errors:
             QMessageBox.warning(
-                self, "LinRAR", "Some items could not be deleted:\n\n" + "\n".join(errors)
+                self, "LinRAR",
+                "Some items could not be deleted:\n\n" + "\n".join(errors[:20]),
             )
         self._populate_filesystem()
-        if any(i.is_dir for i in selected):
+        if any(tree for _n, _p, tree in targets):
             self.tree.reload(self.current_folder)
+        if not permanent and not refused and not errors:
+            self.statusBar().showMessage(
+                f"Moved {len(targets)} item(s) to the Trash", 5000
+            )
 
     def cmd_rename(self) -> None:
         selected = self.list_view.selected_items()
@@ -2720,6 +3096,8 @@ class MainWindow(QMainWindow):
             self.tree.reload(self.current_folder)
 
     def cmd_find(self) -> None:
+        from .dialogs.misc import FindDialog
+
         dialog = FindDialog(self, self.in_archive)
         if dialog.exec() != FindDialog.DialogCode.Accepted:
             return
@@ -2802,11 +3180,15 @@ class MainWindow(QMainWindow):
             self._select_named(os.path.basename(target))
 
     def cmd_info(self) -> None:
+        from .dialogs.misc import InfoDialog
+
         if self.archive_info is None:
             return
         InfoDialog(self, self.archive_info).exec()
 
     def cmd_comment(self) -> None:
+        from .dialogs.misc import CommentDialog
+
         backend = self._backend_for_open_archive()
         if backend is None or self.archive_path is None or self.archive_info is None:
             return
@@ -2929,6 +3311,8 @@ class MainWindow(QMainWindow):
         ``.sfx`` stub, because "which of the two do I want?" is a question the
         dialog can answer far better than a menu of two similar entries.
         """
+        from .dialogs.sfx import SfxDialog, SfxKindDialog
+
         source = self.archive_path
         if source is None:
             selected = [
@@ -3064,6 +3448,8 @@ class MainWindow(QMainWindow):
         self.list_view.selectAll()
 
     def cmd_wizard(self) -> None:
+        from .dialogs.wizard import WizardDialog
+
         dialog = WizardDialog(
             self,
             current_folder=self.current_folder,
@@ -3078,21 +3464,21 @@ class MainWindow(QMainWindow):
             if not self.open_archive(dialog.archive_path):
                 return
             SETTINGS.set("places/extract_folder", dialog.destination)
-            self.cmd_extract_to()
+            self._extract(ask_options=True, destination=dialog.destination)
         elif dialog.task == TASK_CREATE:
             self.cmd_add(dialog.files)
         elif dialog.task == TASK_ADD:
             self._add_to_existing(dialog.archive_path, dialog.files)
 
-    def _add_to_existing(self, archive: str, files: list[str]) -> None:
-        """Add files to an archive that already exists."""
+    def _add_to_existing(self, archive: str, files: list[str]) -> bool:
+        """Add files to an archive that already exists.  True when done."""
         if not files:
-            return
+            return False
         try:
             backend, fmt = REGISTRY.for_path(archive)
         except OperationError as exc:
             QMessageBox.warning(self, "LinRAR", exc.message)
-            return
+            return False
         # Which formats can be written is ArchiveFormat's to say; listing them
         # again here was a second copy of that answer, free to drift.
         if fmt.read_only:
@@ -3103,7 +3489,7 @@ class MainWindow(QMainWindow):
                 "Only RAR, ZIP and 7z archives can be updated. Use Tools > "
                 "Convert archives to change the format first.",
             )
-            return
+            return False
 
         base = os.path.commonpath(
             [os.path.dirname(os.path.abspath(f)) or "/" for f in files]
@@ -3111,7 +3497,7 @@ class MainWindow(QMainWindow):
         options = CompressOptions(
             archive_path=archive, format=fmt, base_folder=base
         )
-        plan = _size_plan(files)
+        plan = self._busy(_size_plan, files, notice="Counting the files to add...")
 
         def work(ctx: TaskContext):
             backend.create(files, options, ctx)
@@ -3128,10 +3514,14 @@ class MainWindow(QMainWindow):
         if not ok:
             if error is not None:
                 self._report(error)
-            return
+            return False
         self.statusBar().showMessage(
-            f"Added {len(plan)} file(s) to {archive}", 5000
+            f"Added {len(plan)} file(s) to {os.path.basename(archive)}", 5000
         )
+        if self.in_archive and self.archive_path == archive:
+            # The listing on screen is the archive that just changed.
+            self.refresh()
+        return True
 
     # -- selection ---------------------------------------------------------
 
@@ -3303,47 +3693,76 @@ class MainWindow(QMainWindow):
     def cmd_paste(self) -> None:
         from PyQt6.QtWidgets import QApplication
 
-        if self.in_archive:
-            QMessageBox.information(
-                self,
-                "LinRAR",
-                "To put files into this archive, close it and use Add.",
-            )
-            return
         mime = QApplication.clipboard().mimeData()
-        if not mime.hasUrls():
+        if mime is None or not mime.hasUrls():
             return
         sources = [u.toLocalFile() for u in mime.urls() if u.isLocalFile()]
         if not sources:
             return
+        if self.in_archive:
+            # Pasting into an open archive means adding to it, as in WinRAR.
+            self._add_into_open_archive(sources)
+            return
 
-        cut = bool(getattr(self, "_pending_cut", None))
-        errors = []
-        for source in sources:
-            target = os.path.join(self.current_folder, os.path.basename(source))
-            if os.path.abspath(source) == os.path.abspath(target):
-                continue
-            if os.path.exists(target):
-                target = _unique_path(target)
-            try:
-                if cut and source in self._pending_cut:
-                    shutil.move(source, target)
-                elif os.path.isdir(source):
-                    shutil.copytree(source, target, symlinks=True)
-                else:
-                    shutil.copy2(source, target)
-            except OSError as exc:
-                errors.append(f"{os.path.basename(source)}: {exc}")
+        # Files cut in a file manager arrive marked as such, and moving them
+        # is what the user asked for; LinRAR used to copy them regardless.
+        gnome = bytes(mime.data("x-special/gnome-copied-files"))
+        kde = bytes(mime.data("application/x-kde-cutselection"))
+        elsewhere_cut = gnome.split(b"\n", 1)[0].strip() == b"cut" or kde.strip() == b"1"
+        cut = bool(self._pending_cut) or elsewhere_cut
+        pending = set(sources) if elsewhere_cut else set(self._pending_cut)
+        folder = self.current_folder
+        plan = [
+            (source, os.path.join(folder, os.path.basename(source.rstrip("/"))))
+            for source in sources
+        ]
+
+        def work(ctx: TaskContext):
+            errors: list[str] = []
+            placed: list[str] = []
+            for index, (source, target) in enumerate(plan, start=1):
+                if ctx.cancelled:
+                    break
+                if os.path.abspath(source) == os.path.abspath(target):
+                    continue
+                ctx.on_file(os.path.basename(source))
+                if os.path.exists(target):
+                    target = _unique_path(target)
+                try:
+                    if cut and source in pending:
+                        shutil.move(source, target)
+                    elif os.path.isdir(source) and not os.path.islink(source):
+                        shutil.copytree(source, target, symlinks=True)
+                    else:
+                        shutil.copy2(source, target, follow_symlinks=False)
+                    placed.append(os.path.basename(target))
+                except (OSError, shutil.Error) as exc:
+                    errors.append(f"{os.path.basename(source)}: {exc}")
+                ctx.on_total(int(index * 100 / len(plan)))
+            return placed, errors
+
+        ok, result, error = self._run_task(
+            work, "Moving files" if cut else "Copying files",
+            total_items=len(plan),
+        )
+        if ok is None:
+            return
         self._pending_cut = []
+        if not ok:
+            if error is not None:
+                self._report(error)
+            result = ([], [])
+        placed, errors = result or ([], [])
         if errors:
             QMessageBox.warning(
-                self, "LinRAR", "Some items could not be pasted:\n\n" + "\n".join(errors)
+                self, "LinRAR",
+                "Some items could not be pasted:\n\n" + "\n".join(errors[:20]),
             )
-        elif sources:
+        elif placed:
             self.statusBar().showMessage(
-                f"{'Moved' if cut else 'Copied'} {len(sources)} item(s) here", 5000
+                f"{'Moved' if cut else 'Copied'} {len(placed)} item(s) here", 5000
             )
-        self._populate_filesystem(os.path.basename(sources[0]) if sources else "")
+        self._populate_filesystem(placed[0] if placed else "")
         self.tree.reload(self.current_folder)
 
     def cmd_copy_path(self) -> None:
@@ -3358,6 +3777,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Path copied to the clipboard", 4000)
 
     def cmd_properties(self) -> None:
+        from .dialogs.tools import PropertiesDialog
+
         items = self.list_view.selected_items()
         if not items:
             if self.in_archive and self.archive_info is not None:
@@ -3429,6 +3850,8 @@ class MainWindow(QMainWindow):
     # -- new tool commands -------------------------------------------------
 
     def cmd_convert_archives(self) -> None:
+        from .dialogs.convert import ConvertDialog
+
         sources = []
         if not self.in_archive:
             sources = [
@@ -3442,6 +3865,8 @@ class MainWindow(QMainWindow):
             self._populate_filesystem()
 
     def cmd_report(self) -> None:
+        from .dialogs.tools import ReportDialog
+
         if self.archive_info is None:
             QMessageBox.information(
                 self, "LinRAR", "Open an archive to generate a report."
@@ -3450,6 +3875,8 @@ class MainWindow(QMainWindow):
         ReportDialog(self, self.archive_info).exec()
 
     def cmd_profiles(self) -> None:
+        from .dialogs.tools import ProfileDialog
+
         dialog = ProfileDialog(self)
         if dialog.exec() == ProfileDialog.DialogCode.Accepted and dialog.chosen:
             self._pending_profile = dialog.chosen
@@ -3460,9 +3887,13 @@ class MainWindow(QMainWindow):
             )
 
     def cmd_passwords(self) -> None:
+        from .dialogs.tools import PasswordManagerDialog
+
         PasswordManagerDialog(self).exec()
 
     def cmd_organize_favorites(self) -> None:
+        from .dialogs.tools import FavoritesDialog
+
         if FavoritesDialog(self).exec() == FavoritesDialog.DialogCode.Accepted:
             self._rebuild_favorites()
 
@@ -3600,9 +4031,13 @@ class MainWindow(QMainWindow):
             ChecksumDialog(self, list(results)).exec()
 
     def cmd_help_topics(self) -> None:
+        from .dialogs.misc import HelpDialog
+
         HelpDialog(self).exec()
 
     def cmd_shortcuts(self) -> None:
+        from .dialogs.misc import HelpDialog
+
         HelpDialog(self, page=HelpDialog.SHORTCUTS).exec()
 
     # ------------------------------------------------------------------
@@ -3751,6 +4186,8 @@ class MainWindow(QMainWindow):
 
     def cmd_customize(self) -> None:
         """Options > Customize: toolbar, file list and layout in one place."""
+        from .dialogs.customize import CustomizeDialog
+
         dialog = CustomizeDialog(self)
         dialog.applied.connect(self._apply_customization)
         if dialog.exec() == CustomizeDialog.DialogCode.Accepted:
@@ -3788,6 +4225,8 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Interface reset", 3000)
 
     def cmd_settings(self) -> None:
+        from .dialogs.misc import SettingsDialog
+
         if SettingsDialog(self).exec() != SettingsDialog.DialogCode.Accepted:
             return
         chosen = theme.resolve(SETTINGS.get("view/theme"))
@@ -3798,9 +4237,13 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     def cmd_benchmark(self) -> None:
+        from .dialogs.misc import BenchmarkDialog
+
         BenchmarkDialog(self).exec()
 
     def cmd_dependencies(self) -> None:
+        from .dialogs.dependencies import DependenciesDialog
+
         DependenciesDialog(self).exec()
         # Tool availability may have changed, so re-evaluate what is possible.
         REGISTRY.refresh()
@@ -3845,6 +4288,8 @@ class MainWindow(QMainWindow):
         self._startup_check.schedule()
 
     def cmd_about(self) -> None:
+        from .dialogs.misc import AboutDialog
+
         AboutDialog(self).exec()
 
     def cmd_add_favorite(self) -> None:
@@ -4046,6 +4491,143 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
 
+#: How the address bar names a format, in WinRAR's words where it has them.
+_FORMAT_WORDS = {
+    ArchiveFormat.RAR5: "RAR 5.x",
+    ArchiveFormat.RAR4: "RAR 4.x",
+}
+
+
+class _Signal(QObject):
+    """A signal a plain worker thread can emit into the GUI thread."""
+
+    fired = pyqtSignal()
+
+
+class _ReadingNotice(QDialog):
+    """The box :meth:`MainWindow._busy` puts up when a read is taking a while.
+
+    No buttons: the read cannot be interrupted part way, and it is about to
+    end anyway.  It exists so that a right-click "Extract here" on a large
+    archive shows *something* during the seconds the listing takes.
+    """
+
+    def __init__(self, parent, text: str) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("LinRAR")
+        self.setWindowIcon(icons.icon("app"))
+        self.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+        self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
+        self.setMinimumWidth(380)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(10)
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        art = QLabel()
+        art.setPixmap(icons.pixmap("archive", 32))
+        row.addWidget(art, 0, Qt.AlignmentFlag.AlignTop)
+        label = QLabel(text)
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setWordWrap(True)
+        row.addWidget(label, 1)
+        layout.addLayout(row)
+        bar = QProgressBar()
+        bar.setRange(0, 0)  # no figure to give: a moving bar says "working"
+        bar.setTextVisible(False)
+        layout.addWidget(bar)
+
+
+class _ArchiveIndex:
+    """An archive's folders and what each one holds, from one pass.
+
+    Browsing used to walk the whole member list every time the user stepped
+    into a folder, comparing every name against the folder's prefix: in an
+    archive of half a million members that was half a million string tests
+    per double-click, and the folder tree was built the same way.  This reads
+    the list once per listing and then answers each folder in proportion to
+    what that folder actually contains.
+
+    Folders that no member names explicitly (most archives store only files)
+    are implied by the paths beneath them, as they always were.
+    """
+
+    def __init__(self, info: ArchiveInfo) -> None:
+        self.info = info
+        #: folder -> [mtime, the folder's own entry or None]
+        self._dirs: dict[str, list] = {}
+        #: parent folder -> its child folders' full paths, first seen first
+        self._subdirs: dict[str, list[str]] = {}
+        #: parent folder -> the file entries directly inside it
+        self._files: dict[str, list] = {}
+        #: Bytes the whole archive unpacks to, for the address bar.
+        self.unpacked = 0
+        for entry in info.entries:
+            key = entry.name.rstrip("/")
+            if not key:
+                continue
+            if not entry.is_dir:
+                self.unpacked += entry.size
+            parent = key.rpartition("/")[0]
+            if entry.is_dir:
+                record = self._dirs.get(key)
+                if record is None:
+                    self._ensure(parent, entry.mtime)
+                    self._dirs[key] = [entry.mtime, entry]
+                    self._subdirs.setdefault(parent, []).append(key)
+                elif record[1] is None:
+                    # Implied by a member below it first, named outright
+                    # later: keep the entry, which carries its attributes.
+                    record[1] = entry
+                    record[0] = entry.mtime or record[0]
+                continue
+            self._ensure(parent, entry.mtime)
+            self._files.setdefault(parent, []).append(entry)
+
+    def _ensure(self, folder: str, mtime) -> None:
+        """Register *folder* and every folder above it, if not yet known."""
+        while folder and folder not in self._dirs:
+            self._dirs[folder] = [mtime, None]
+            parent = folder.rpartition("/")[0]
+            self._subdirs.setdefault(parent, []).append(folder)
+            folder = parent
+
+    def subfolders(self, folder: str) -> list[str]:
+        """Full paths of the folders directly inside *folder*."""
+        return self._subdirs.get(folder, [])
+
+    def items_in(self, folder: str) -> list[ListingItem]:
+        """The rows the file list shows for *folder*."""
+        items: list[ListingItem] = []
+        for path in self._subdirs.get(folder, ()):
+            mtime, entry = self._dirs[path]
+            items.append(
+                ListingItem(
+                    name=path.rsplit("/", 1)[-1],
+                    path=entry.name if entry is not None else path,
+                    is_dir=True,
+                    mtime=mtime,
+                    entry=entry,
+                )
+            )
+        for entry in self._files.get(folder, ()):
+            items.append(
+                ListingItem(
+                    name=entry.name.rstrip("/").rsplit("/", 1)[-1],
+                    path=entry.name,
+                    is_dir=False,
+                    size=entry.size,
+                    packed=entry.packed_size,
+                    mtime=entry.mtime,
+                    crc=entry.crc,
+                    encrypted=entry.encrypted,
+                    is_link=entry.is_link,
+                    entry=entry,
+                )
+            )
+        return items
+
+
 class _StoredPasswords:
     """The saved passwords that fit one archive, offered one at a time.
 
@@ -4081,6 +4663,37 @@ class _StoredPasswords:
     def used(self, password: Optional[str]) -> bool:
         """Did *password* come from the store rather than from the user?"""
         return bool(password) and password in self._taken
+
+
+def _plural(count: int, word: str) -> str:
+    return f"{count} {word}" + ("" if count == 1 else "s")
+
+
+def _describe_selection(items: list[ListingItem]) -> str:
+    """"Selected 2 folders and 3 files, 12 345 bytes", the way WinRAR puts it."""
+    if not items:
+        return ""
+    folders = sum(1 for item in items if item.is_dir)
+    files = len(items) - folders
+    size = sum(item.size for item in items if not item.is_dir)
+    if not files:
+        return f"Selected {_plural(folders, 'folder')}"
+    text = f"{_plural(files, 'file')}, {format_size(size)} bytes"
+    if folders:
+        text = f"{_plural(folders, 'folder')} and {text}"
+    return f"Selected {text}"
+
+
+def _describe_totals(folders: int, files: int, size: int) -> str:
+    """"Total 3 folders and 12 345 bytes in 7 files", the way WinRAR puts it."""
+    if not files and not folders:
+        return "Empty folder"
+    if not files:
+        return f"Total {_plural(folders, 'folder')}"
+    text = f"{format_size(size)} bytes in {_plural(files, 'file')}"
+    if folders:
+        text = f"{_plural(folders, 'folder')} and {text}"
+    return f"Total {text}"
 
 
 def _size_plan(paths: list[str]) -> dict[str, int]:
@@ -4128,6 +4741,19 @@ def _shorten_path(path: str, limit: int = 58) -> str:
     return (shown[:room] + ".../" + name) if room > 4 else ".../" + name
 
 
+def _move_to_trash(path: str) -> bool:
+    """Put *path* in the desktop's trash (freedesktop.org), as Qt does it."""
+    from PyQt6.QtCore import QFile
+
+    try:
+        result = QFile.moveToTrash(path)
+    except (AttributeError, TypeError):
+        return False
+    if isinstance(result, tuple):
+        result = result[0]
+    return bool(result)
+
+
 def _index_by_name(folder: str) -> dict[str, str]:
     """base name -> where it is, from one walk of *folder*.
 
@@ -4153,15 +4779,40 @@ def _unique_path(target: str) -> str:
     return f"{stem}({index}){ext}"
 
 
+def _volume_groups(paths: list[str]) -> dict[str, list[str]]:
+    """The archives in *paths*, with every part of a split set put together.
+
+    Selecting all twelve parts of a set and choosing Extract used to unpack
+    the whole set twelve times over, each time asking whether to overwrite
+    what the previous pass had just written.  Each set is now keyed by its
+    first volume, in the order the user listed them, with the parts that
+    stand for it.
+    """
+    groups: dict[str, list[str]] = {}
+    for path in paths:
+        first = first_volume(path) or path
+        groups.setdefault(first, []).append(path)
+    return groups
+
+
+#: Extensions taken off an archive's name to name the folder it unpacks to.
+_ARCHIVE_SUFFIXES = frozenset((
+    ".rar", ".zip", ".7z", ".tar", ".gz", ".bz2", ".xz", ".zst", ".lz",
+    ".lz4", ".lzma", ".z", ".tgz", ".tbz", ".tbz2", ".txz", ".tzst", ".cab",
+    ".iso", ".arj", ".lzh", ".cbr", ".cbz", ".wim", ".sfx",
+))
+
+
 def _archive_stem(path: str) -> str:
-    """"foo.part01.rar" -> "foo", "foo.tar.gz" -> "foo"."""
+    """"foo.part01.rar" -> "foo", "foo.tar.gz" -> "foo", "foo.7z.001" -> "foo"."""
     name = os.path.basename(path)
+    # A numbered volume of a 7-Zip or plain split set: "foo.7z.001".
+    name = re.sub(r"\.\d{3}$", "", name)
     for _ in range(2):
         stem, ext = os.path.splitext(name)
-        if ext.lower() in (".rar", ".zip", ".7z", ".gz", ".bz2", ".xz", ".tar", ".zst"):
+        if ext.lower() in _ARCHIVE_SUFFIXES and stem:
             name = stem
         else:
             break
-    if name.lower().endswith(".part01") or name.lower().endswith(".part1"):
-        name = name.rsplit(".", 1)[0]
+    name = re.sub(r"\.part\d+$", "", name, flags=re.IGNORECASE)
     return name or "extracted"

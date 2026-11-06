@@ -15,6 +15,7 @@ import os
 import pty
 import re
 import selectors
+import signal
 import subprocess
 import termios
 import threading
@@ -42,39 +43,54 @@ FILE_LINE_RE = re.compile(
 _STATUS_TAIL_RE = re.compile(r"(?:\s+(?:\d{1,3}%|OK|Failed))+\s*$")
 
 
+#: The only characters that change what is on the current line other than by
+#: appending to it.  Backspaces come in runs (rar erases its whole percentage
+#: field at once), so a run is one match rather than one per character.
+_CONTROL_RE = re.compile(r"\n|\r|\x08+")
+
+
 class LineAssembler:
     """Replays ``\\b``, ``\\r`` and ``\\n`` to reconstruct terminal output.
 
     Feed it raw decoded text; it yields ``(line, final)`` tuples where *final*
     is ``True`` for lines terminated by a newline and ``False`` for the
     still-being-rewritten current line.
+
+    Works on whole runs of ordinary text between control characters rather
+    than one character at a time: extracting a large archive streams
+    megabytes through here, and a Python loop per character was the single
+    most expensive thing the worker thread did.
     """
 
     def __init__(self) -> None:
-        self._buf: list[str] = []
+        self._buf = ""
 
     def feed(self, text: str) -> list[tuple[str, bool]]:
         out: list[tuple[str, bool]] = []
-        for ch in text:
-            if ch == "\n":
-                out.append(("".join(self._buf), True))
-                self._buf = []
-            elif ch == "\r":
+        buf = self._buf
+        start = 0
+        for match in _CONTROL_RE.finditer(text):
+            buf += text[start:match.start()]
+            control = match.group()
+            if control == "\n":
+                out.append((buf, True))
+                buf = ""
+            elif control == "\r":
                 # Carriage return without newline restarts the line.
-                self._buf = []
-            elif ch == "\b":
-                if self._buf:
-                    self._buf.pop()
+                buf = ""
             else:
-                self._buf.append(ch)
-        if self._buf:
-            out.append(("".join(self._buf), False))
+                buf = buf[: max(0, len(buf) - len(control))]
+            start = match.end()
+        buf += text[start:]
+        self._buf = buf
+        if buf:
+            out.append((buf, False))
         return out
 
     def flush(self) -> Optional[str]:
         if self._buf:
-            line = "".join(self._buf)
-            self._buf = []
+            line = self._buf
+            self._buf = ""
             return line
         return None
 
@@ -134,10 +150,39 @@ class ProcessRunner:
 
         self._proc: Optional[subprocess.Popen] = None
         self._cancelled = threading.Event()
+        #: A paused child is silent too, and must not be mistaken for one
+        #: sitting at a password prompt.
+        self._paused = False
         self.output_lines: list[str] = []
         self.returncode: int = -1
 
     # -- lifecycle ---------------------------------------------------------
+
+    def _signal_group(self, signum: int) -> None:
+        """Signal the child's whole process group, or just the child.
+
+        Every child is started as the leader of a session of its own, so its
+        group id is its pid; a helper it spawned stops and starts with it.
+        """
+        proc = self._proc
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            os.killpg(proc.pid, signum)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.send_signal(signum)
+            except (ProcessLookupError, OSError):
+                pass
+
+    def pause(self) -> None:
+        """Freeze the child where it stands (the progress window's Pause)."""
+        self._paused = True
+        self._signal_group(signal.SIGSTOP)
+
+    def resume(self) -> None:
+        self._paused = False
+        self._signal_group(signal.SIGCONT)
 
     def cancel(self) -> None:
         """Ask the child to stop; escalate to SIGKILL if it ignores us."""
@@ -149,6 +194,8 @@ class ProcessRunner:
             proc.terminate()
         except (ProcessLookupError, OSError):
             return
+        # A paused child holds the SIGTERM until it runs again.
+        self.resume()
         try:
             proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
@@ -265,7 +312,7 @@ class ProcessRunner:
         def drain() -> bytes:
             """Read what is there, treating a closed pty as end of file."""
             try:
-                return os.read(read_fd, 8192)
+                return os.read(read_fd, 65536)
             except OSError as exc:
                 # A pty whose child has gone reports EIO rather than EOF.
                 if on_pty and exc.errno not in (errno.EIO, errno.EBADF):
@@ -286,7 +333,8 @@ class ProcessRunner:
                     text, decoder_buf = _decode_partial(decoder_buf)
                     if text:
                         self._dispatch(assembler.feed(text))
-                if not ready and pending and proc.poll() is None:
+                if (not ready and pending and not self._paused
+                        and proc.poll() is None):
                     # Silence with the child still running is what a prompt
                     # looks like from out here.
                     try:

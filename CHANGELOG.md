@@ -4,6 +4,80 @@ All notable changes to LinRAR, newest first.
 
 ## Unreleased
 
+### Right-click jobs no longer open the whole window
+
+- **Extract here, Extract to..., Add to archive... and Test archive** from the
+  file manager's menu now behave like WinRAR's: the job's own dialogs and its
+  progress box are all that appears, and LinRAR exits when the job is done
+  (status 0 when it all worked, 1 when it did not). The main window used to
+  open behind every one of these and stay open afterwards.
+- The browser still comes up when a job needs it: choosing **Go to folder** or
+  **Open volume 1** in an error report brings it up and LinRAR carries on as an
+  ordinary session.
+- With no window behind it, **Background** on the progress box minimises it
+  rather than hiding it, so a running job always keeps a handle.
+
+### Faster
+
+- **Start-up is about 45% faster** (about 0.55 s to about 0.30 s on the
+  development machine). Icons are drawn only at the sizes actually painted,
+  through Qt's own SVG icon engine, instead of six sizes each up front; the
+  theme's painted check boxes and arrows are reused from the last run instead
+  of being repainted and rewritten (76 files) on every launch; and the archive,
+  extraction, wizard and tool dialogs load when first opened.
+- **Opening a large archive no longer freezes the window.** The listing is read
+  on a worker thread while the window keeps painting, and a small *Reading...*
+  box appears if it takes more than a moment.
+- **Browsing inside a large archive is instant.** The member list is indexed
+  once per listing; stepping into a folder used to scan every member of the
+  archive, and the folder tree built a node for every folder up front. It now
+  fills branches as they are opened.
+- **Quick jobs do not flash a progress window.** Viewing a small member,
+  renaming, deleting: a job that is over within a third of a second never gets
+  one.
+- Output from rar and 7-Zip is processed in runs instead of one character at a
+  time, and file names are passed to the progress box at most 20 times a
+  second, which is what kept the GUI thread busy on archives of many small
+  files.
+- The status bar no longer re-adds the whole listing and asks the filesystem
+  for free space on every arrow-key press; opening a folder with hundreds of
+  subfolders in the tree no longer reads every one of them first; paste and
+  permanent delete run as tasks instead of freezing the window.
+
+### WinRAR's behaviour
+
+- **Pause** on the progress box (stops the archiver where it stands; the clock
+  stops with it).
+- **Extract to...** proposes a folder named after the archive, beside it, as
+  WinRAR does, rather than wherever the previous extraction went.
+- **Several archives with Extract to...** get one dialog for all of them, with
+  *Extract archives to subfolders* on.
+- **Delete** sends files on disk to the Trash; **Shift+Del** deletes them
+  permanently. Delete used to remove everything permanently.
+- **Dropping or pasting files onto an open archive adds them to it**, after
+  asking. It used to open a dialog for a new archive somewhere else.
+- The address bar inside an archive reads
+  `archive.rar\folder - RAR 5.x archive, unpacked size ... bytes`.
+- The status bar reads `Selected 2 files, 1 234 bytes` and
+  `Total 3 folders and 12 345 bytes in 7 files`.
+- Files cut in another file manager are moved when pasted, not copied.
+
+### Fixed
+
+- Selecting every part of a split archive and choosing **Extract** or **Test**
+  unpacked (or tested) the whole set once per part, asking about overwriting
+  each time. Each set is now handled once.
+- Testing an archive with encrypted file names from the right-click menu asked
+  for the password a second time.
+- Testing several archives at once showed one message per archive; there is
+  now one summary.
+- **Background** while building a self-extracting AppImage deleted the
+  staging folder from underneath the job that was still using it.
+- The folder created for *Extract to subfolders* kept `.7z.001`, `.partNNN`
+  (three digits) or `.tgz`/`.txz` in its name.
+- Folder rows in the file list were drawn with a default font rather than the
+  theme's.
+
 ## 2.5.0 - 2026-08-06
 
 ### Themes you can install, like WinRAR's

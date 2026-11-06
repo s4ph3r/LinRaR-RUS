@@ -23,9 +23,12 @@ directly.
 from __future__ import annotations
 
 import functools
+import hashlib
+import os
+import stat
 from dataclasses import dataclass, fields as _fields, replace
 
-from PyQt6.QtCore import QByteArray, QRectF, Qt
+from PyQt6.QtCore import QByteArray, QRectF, QStandardPaths, Qt
 from PyQt6.QtGui import QIcon, QImage, QPainter, QPixmap
 from PyQt6.QtSvg import QSvgRenderer
 
@@ -1117,10 +1120,86 @@ def _render(mode: str, name: str, size: int) -> QPixmap:
 
 @functools.lru_cache(maxsize=1024)
 def _icon(mode: str, name: str) -> QIcon:
+    """*name* from build *mode*, drawn only at the sizes actually painted.
+
+    The glyph's SVG is handed to Qt's own SVG icon engine, which renders a
+    size the first time something paints it, at the screen's real pixel
+    ratio, and derives the disabled and selected looks the way the style
+    wants them.  This used to render every icon six times over (16 to 64
+    pixels, each at twice the size) the moment it was first asked for:
+    a tenth of a second of LinRAR's start-up, and about a hundred kilobytes
+    of pixmaps per icon, most of them sizes that never reached the screen.
+    """
+    table = _set(mode)
+    path = _svg_file(table.get(name) or table["file"])
+    if path:
+        result = QIcon(path)
+        if not result.isNull():
+            return result
+    # No writable cache: draw every size up front, as before.
     result = QIcon()
     for size in (16, 20, 24, 32, 48, 64):
         result.addPixmap(_render(mode, name, size))
     return result
+
+
+#: Where the glyphs' SVG files live, once known; "" when nowhere will do.
+_SVG_FOLDER: list[str] = []
+
+#: A cache folder that has grown past this many files is emptied and starts
+#: over: each build of each theme writes its own, and themes come and go.
+_SVG_FOLDER_LIMIT = 4000
+
+
+def _svg_folder() -> str:
+    """The private cache folder for glyph SVGs, made on first use."""
+    if _SVG_FOLDER:
+        return _SVG_FOLDER[0]
+    folder = ""
+    base = QStandardPaths.writableLocation(
+        QStandardPaths.StandardLocation.CacheLocation
+    )
+    if base:
+        candidate = os.path.join(base, "glyphs")
+        try:
+            os.makedirs(candidate, mode=0o700, exist_ok=True)
+            info = os.lstat(candidate)
+            if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid():
+                folder = candidate
+                names = os.listdir(candidate)
+                if len(names) > _SVG_FOLDER_LIMIT:
+                    for stale in names:
+                        try:
+                            os.unlink(os.path.join(candidate, stale))
+                        except OSError:
+                            pass
+        except OSError:
+            folder = ""
+    _SVG_FOLDER.append(folder)
+    return folder
+
+
+def _svg_file(svg: str) -> str:
+    """A file holding *svg*, named after its contents so it is written once."""
+    folder = _svg_folder()
+    if not folder:
+        return ""
+    data = svg.encode("utf-8")
+    path = os.path.join(folder, hashlib.sha1(data).hexdigest()[:24] + ".svg")
+    if os.path.isfile(path):
+        return path
+    staging = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(staging, "wb") as handle:
+            handle.write(data)
+        os.replace(staging, path)
+    except OSError:
+        try:
+            os.unlink(staging)
+        except OSError:
+            pass
+        return ""
+    return path
 
 
 def icon(name: str) -> QIcon:

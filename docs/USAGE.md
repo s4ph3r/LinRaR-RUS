@@ -154,18 +154,31 @@ Whatever you used last time is what the dialog opens with next time.
 
 **Extract To** (`Alt+E`) opens the full dialog: destination with a folder tree
 and history, update mode, overwrite mode, extract to subfolders, keep broken
-files, and full-paths / no-paths. **Alt+W** unpacks straight into the current
-folder.
+files, and full-paths / no-paths. As in WinRAR, the destination it proposes is
+a folder named after the archive, beside it; earlier destinations are in the
+drop-down. With several archives selected there is one dialog for all of them,
+with *Extract archives to subfolders* already on. **Alt+W** unpacks straight
+into the current folder.
+
+Selecting every part of a split archive (`.part1.rar`, `.part2.rar`, ...) and
+extracting or testing handles the set once, not once per part.
 
 With *Ask before overwrite*, the default, conflicts are collected before any
 work starts and shown in one prompt with **Yes / Yes to All / No / No to All /
 Rename**.
 
-**Extracting never moves you.** Unpacking an archive from the file list, from
-the right-click menu or from the command line leaves the browser exactly where
-it is: LinRAR reads the archive, shows the progress window, and puts the files
-beside it; it does not open the archive in the background first. The listing
-refreshes when it is done, so the new files appear where you are looking.
+**Extracting never moves you.** Unpacking an archive from the file list leaves
+the browser exactly where it is: LinRAR reads the archive, shows the progress
+window, and puts the files beside it; it does not open the archive in the
+background first. The listing refreshes when it is done, so the new files
+appear where you are looking. A job that is over within a third of a second
+never gets a progress window at all.
+
+From the **right-click menu or the command line** there is no browser: the job
+shows its own dialogs and progress box and nothing else, and LinRAR exits when
+it is done, as WinRAR does from Explorer. If something goes wrong and you pick
+**Go to folder** or **Open volume 1** in the report, the main window comes up
+and stays.
 
 ### The progress window
 
@@ -180,8 +193,10 @@ Beside them: elapsed time, time left, bytes processed of the total, the file
 count (`14 of 38`), the current speed, and, while an archive is being
 written, how far it has been compressed. The percentage is in the window
 title, so the taskbar carries it when the window is behind something else.
-**Background** hands the job off and reports when it finishes; **Cancel**
-stops it.
+**Background** hands the job off and reports when it finishes (for a
+right-click job, which has no window behind it, it minimises the box instead);
+**Pause** stops the archiver where it stands until you press **Continue**, and
+the clock stops with it; **Cancel** stops it for good, paused or not.
 
 Extracting into a folder you do not own is not refused: LinRAR asks for
 administrator rights, unpacks into a private staging folder, and moves the
@@ -407,6 +422,10 @@ linrar -c                      # where every setting comes from
 linrar -- -odd-name.rar        # -- ends the options
 ```
 
+The four actions run without the main window and exit when they are done:
+**0** when every archive was handled, **1** when any was not (cancelled,
+damaged, wrong password). Testing several archives ends with one summary.
+
 Short options are not bundled: write `-x -t`, never `-xt`. An unknown option is
 an error that suggests the one you meant, and an action with nothing to act on
 fails before a window opens; both exit **2**. `--inspect` exits **1** for a file
@@ -430,7 +449,8 @@ opening a window, with status **1**.
 | `Alt+Q` | convert archives |
 | `Alt+G` | generate report |
 | `Ctrl+K` | calculate checksums |
-| `Del` / `F2` / `F7` | delete / rename / new folder |
+| `Del` / `F2` / `F7` | delete (to the Trash on disk) / rename / new folder |
+| `Shift+Del` | delete files on disk permanently |
 | `Ctrl+O` / `Ctrl+W` | open / close archive |
 | `Alt+Left` / `Alt+Right` | back / forward |
 | `Backspace` / `F5` | up one level / refresh and clear the filter |

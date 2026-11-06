@@ -24,7 +24,7 @@ from PyQt6.QtCore import (
     QUrl,
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QFont
+from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
@@ -126,6 +126,10 @@ class ListingItem:
     #: Filled in on first use; never part of what a caller constructs.
     _type_name: Optional[str] = field(default=None, repr=False, compare=False)
     _icon_name: Optional[str] = field(default=None, repr=False, compare=False)
+    _kind: Optional[filetypes.FileType] = field(
+        default=None, repr=False, compare=False
+    )
+    _modified: Optional[str] = field(default=None, repr=False, compare=False)
 
     @property
     def _identity(self) -> filetypes.FileType:
@@ -133,11 +137,27 @@ class ListingItem:
 
         A member of an archive has no path to read, and a name with an
         extension needs no reading, so the overwhelming majority of rows are
-        answered without any I/O at all.
+        answered without any I/O at all.  Kept once known: the Type column and
+        the icon both ask, and for a file with no extension each asking used
+        to mean opening and reading the file again.
         """
-        if self.entry is None and self.path and not filetypes.extension_of(self.name):
-            return filetypes.identify_file(self.path, self.name)
-        return filetypes.by_name(self.name)
+        if self._kind is None:
+            if (self.entry is None and self.path
+                    and not filetypes.extension_of(self.name)):
+                self._kind = filetypes.identify_file(self.path, self.name)
+            else:
+                self._kind = filetypes.by_name(self.name)
+        return self._kind
+
+    @property
+    def modified_text(self) -> str:
+        """The Modified column, formatted once rather than on every paint."""
+        if self._modified is None:
+            self._modified = (
+                "" if self.is_parent or self.mtime is None
+                else self.mtime.strftime("%d/%m/%Y %H:%M")
+            )
+        return self._modified
 
     @property
     def type_name(self) -> str:
@@ -249,17 +269,12 @@ class FileListModel(QAbstractTableModel):
 
         if role == Qt.ItemDataRole.ForegroundRole:
             if item.is_parent:
-                return QColor(theme.current().text_dim)
+                return _tint("text_dim")
             if item.encrypted:
                 # WinRAR tints encrypted members.
-                return QColor(theme.current().ok)
+                return _tint("ok")
             if item.is_link:
-                return QColor(theme.current().info)
-
-        if role == Qt.ItemDataRole.FontRole and item.is_dir and not item.is_parent:
-            font = QFont()
-            font.setBold(False)
-            return font
+                return _tint("info")
 
         if role == Qt.ItemDataRole.ToolTipRole:
             return self._tooltip(item)
@@ -279,9 +294,7 @@ class FileListModel(QAbstractTableModel):
         if column == COL_TYPE:
             return item.type_name
         if column == COL_MODIFIED:
-            if item.is_parent or item.mtime is None:
-                return ""
-            return item.mtime.strftime("%d/%m/%Y %H:%M")
+            return item.modified_text
         if column == COL_CRC:
             if not self.archive_mode or item.is_parent or item.is_dir:
                 return ""
@@ -692,6 +705,22 @@ def _selection(view: QAbstractItemView) -> list[ListingItem]:
         rows.update(range(span.top(), span.bottom() + 1))
     items = [model.item_at(row) for row in sorted(rows)]
     return [i for i in items if i is not None and not i.is_parent]
+
+
+#: colour string -> QColor, so painting a row does not parse a colour per
+#: cell.  Keyed on the value rather than the theme, so a theme change can
+#: never be served a tint from the theme before it.
+_TINTS: dict[str, QColor] = {}
+
+
+def _tint(name: str) -> QColor:
+    value = str(getattr(theme.current(), name))
+    color = _TINTS.get(value)
+    if color is None:
+        if len(_TINTS) > 64:
+            _TINTS.clear()
+        color = _TINTS[value] = QColor(value)
+    return color
 
 
 def _icon_size():
