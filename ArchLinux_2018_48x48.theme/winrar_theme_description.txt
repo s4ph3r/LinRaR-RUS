@@ -1,0 +1,2 @@
+title=ArchLinux 2018 48x48 
+about=ArchLinux IconPack by Squamifer           https://squamifer.ovh/

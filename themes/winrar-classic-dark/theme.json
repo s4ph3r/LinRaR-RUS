@@ -1,0 +1,118 @@
+{
+  "name": "WinRAR Classic Dark",
+  "base": "dark",
+  "icon_style": "flat",
+  "description": "Тёмная версия классической темы WinRAR с оригинальными иконками",
+  "colors": {
+    "window": "#2B2F36",
+    "base": "#1F232A",
+    "alt_base": "#262B33",
+    "text": "#E7EAEE",
+    "text_dim": "#A3ABB6",
+    "disabled": "#6D7580",
+    "link": "#6BB3F2",
+    
+    "bar_top": "#3A404A",
+    "bar_mid": "#31363E",
+    "bar_bottom": "#272C33",
+    "bar_edge": "#14171B",
+    
+    "menubar_top": "#363C45",
+    "menubar_bottom": "#2A2F36",
+    "menu_bg": "#2E343C",
+    "menu_border": "#4A515B",
+    "menu_sep": "#3C434C",
+    
+    "header_top": "#3B424C",
+    "header_mid": "#343A43",
+    "header_bottom": "#2C323A",
+    "header_line": "#262B32",
+    "header_edge": "#191D22",
+    
+    "status_top": "#333942",
+    "status_bottom": "#2A2F36",
+    
+    "pane_bg": "#242931",
+    "pane_border": "#3E4550",
+    
+    "frame": "#4C545F",
+    "border": "#3A414A",
+    "shadow": "#191D22",
+    "dark_shadow": "#101317",
+    "light_edge": "#4A515B",
+    "soft_edge": "#363C44",
+    
+    "group_border": "#3E4550",
+    "group_title": "#9CC4EA",
+    "focus_border": "#5B9BD5",
+    
+    "hot_top": "#3F4E60",
+    "hot_mid": "#374553",
+    "hot_bottom": "#303C48",
+    "hot_border": "#5C7691",
+    "press_top": "#26303B",
+    "press_bottom": "#36434F",
+    "press_border": "#6E8CAA",
+    
+    "sel_top": "#3E82CC",
+    "sel_bottom": "#2A66A8",
+    "sel_text": "#FFFFFF",
+    "sel_idle": "#414C5A",
+    "sel_idle_text": "#E7EAEE",
+    "row_hover": "#2C3846",
+    
+    "btn_top": "#434A55",
+    "btn_upper": "#3B424C",
+    "btn_lower": "#343A43",
+    "btn_bottom": "#2C3138",
+    "btn_border": "#545C68",
+    "btn_off": "#2E333A",
+    
+    "tab_top": "#383F49",
+    "tab_mid": "#313841",
+    "tab_bottom": "#2A3038",
+    
+    "prog_bg": "#242931",
+    "prog_1": "#7FD79A",
+    "prog_2": "#47AE68",
+    "prog_3": "#379055",
+    "prog_4": "#2A7645",
+    
+    "tip_bg": "#3A414B",
+    "tip_text": "#E7EAEE",
+    "tip_border": "#5A626D",
+    
+    "sb_bg": "#262B32",
+    "sb_top": "#474F5A",
+    "sb_bottom": "#373E48",
+    "sb_border": "#1B1F25",
+    
+    "arrow": "#C8CFD8",
+    "arrow_off": "#5F6771",
+    "arrow_hot": "#EAF1F8",
+    "twisty": "#98A2AE",
+    
+    "check_bg": "#1F232A",
+    "check_border": "#5A626D",
+    "check_mark": "#7FB8F0",
+    
+    "alert_top": "#4A2E33",
+    "alert_bottom": "#3A252A",
+    
+    "ok": "#4FC08D",
+    "warn": "#E0A94A",
+    "error": "#F2707A",
+    "info": "#6BB3F2",
+    
+    "splitter_hot": "#3A4657"
+  },
+  "metrics": {
+    "radius": 0,
+    "button_radius": 0,
+    "card_radius": 0
+  },
+  "font": {
+    "family": "DejaVu Sans",
+    "size": "9pt"
+  }
+}
