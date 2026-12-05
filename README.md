@@ -174,8 +174,8 @@ Unarchiver на macOS; нативные порты 7-Zip или unrar на BSD. 
 ## <a id="install-sec"></a>Установка
 
 ```bash
-git clone https://github.com/suryanarayanrenjith/LinRAR.git
-cd LinRAR
+git clone https://github.com/s4ph3r/LinRaR-RUS.git
+cd LinRaR-RUS
 ./install.sh
 ```
 
