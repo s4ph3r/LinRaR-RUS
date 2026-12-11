@@ -1,4 +1,4 @@
-"""The "Путь распаковки и параметры" dialog."""
+"""The "Путь извлечение и параметры" dialog."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ class ExtractDialog(QDialog):
         password: Optional[str] = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Путь распаковки и параметры")
+        self.setWindowTitle("Путь извлечение и параметры")
         self.setWindowIcon(icons.icon("extract-to"))
         self.setModal(True)
         self.resize(600, 480)
@@ -57,7 +57,7 @@ class ExtractDialog(QDialog):
         root.setSpacing(8)
 
         if archive_name:
-            title = QLabel(f"Распаковка из  <b>{os.path.basename(archive_name)}</b>")
+            title = QLabel(f"Извлечение из  <b>{os.path.basename(archive_name)}</b>")
             root.addWidget(title)
 
         root.addWidget(QLabel("Путь назначения (будет создан, если не существует)"))
@@ -139,8 +139,8 @@ class ExtractDialog(QDialog):
         update_layout = QVBoxLayout(update_group)
         update_layout.setSpacing(3)
         self.update_group = QButtonGroup(self)
-        self.update_replace = QRadioButton("Распаковать и заменить файлы")
-        self.update_update = QRadioButton("Распаковать и обновить файлы")
+        self.update_replace = QRadioButton("Извлечь и заменить файлы")
+        self.update_update = QRadioButton("Извлечь и обновить файлы")
         self.update_freshen = QRadioButton("Только обновить существующие файлы")
         # "Сохранить параметры" persists these, so start from the saved values.
         saved_update = SETTINGS.get("extract/update")
@@ -180,7 +180,7 @@ class ExtractDialog(QDialog):
         misc_group = QGroupBox("Прочее")
         misc_layout = QVBoxLayout(misc_group)
         misc_layout.setSpacing(3)
-        self.subfolders_check = QCheckBox("Распаковывать архивы в подпапки")
+        self.subfolders_check = QCheckBox("Извлекать архивы в подпапки")
         self.subfolders_check.setChecked(bool(SETTINGS.get("extract/subfolders")))
         self.keep_broken_check = QCheckBox("Сохранять повреждённые файлы")
         self.keep_broken_check.setChecked(bool(SETTINGS.get("extract/keep_broken")))
@@ -205,8 +205,8 @@ class ExtractDialog(QDialog):
 
         paths_group = QGroupBox("Пути файлов")
         paths_layout = QVBoxLayout(paths_group)
-        self.full_paths = QRadioButton("Распаковывать с полными путями")
-        self.no_paths = QRadioButton("Распаковывать без путей")
+        self.full_paths = QRadioButton("Извлекать с полными путями")
+        self.no_paths = QRadioButton("Извлекать без путей")
         self.no_paths.setChecked(bool(SETTINGS.get("extract/no_paths")))
         self.full_paths.setChecked(not self.no_paths.isChecked())
         paths_layout.addWidget(self.full_paths)
@@ -286,20 +286,20 @@ class ExtractDialog(QDialog):
         SETTINGS.set("places/extract_folder", self.path_combo.currentText())
         SETTINGS.sync()
         QMessageBox.information(
-            self, "LinRAR", "Теперь эти параметры используются при распаковке по умолчанию."
+            self, "LinRAR", "Теперь эти параметры используются при извлечении по умолчанию."
         )
 
     def _show_help(self) -> None:
         QMessageBox.information(
             self,
             "Справка",
-            "Путь распаковки и параметры\n\n"
+            "Путь извлечение и параметры\n\n"
             "Введите папку назначения или выберите её из дерева, затем нажмите "
             "ОК.\n\n"
             "- Режим обновления решает, какие файлы записывать.\n"
             "- Режим перезаписи решает, что происходит, когда файл уже "
             "существует.\n"
-            "- «Распаковывать архивы в подпапки» кладёт содержимое в "
+            "- «Извлекать архивы в подпапки» кладёт содержимое в "
             "папку с именем архива.",
         )
 

@@ -46,14 +46,17 @@ PORTFOLIO = "https://surya.is-a.dev/"
 #: in About and are the two links the README points at.
 WEBSITE = WEBSITE_URL
 REPOSITORY = REPOSITORY_URL
+#: This build is the Russian fork of LinRAR; the About box links
+#: people to its repository.
+FORK = "https://github.com/s4ph3r/LinRaR-RUS"
 
 
 class InfoDialog(QDialog):
-    """"Сведения об архиве": WinRAR's Ctrl+I property sheet."""
+    """"Информация об архиве": WinRAR's Ctrl+I property sheet."""
 
     def __init__(self, parent, info: ArchiveInfo) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Сведения об архиве")
+        self.setWindowTitle("Информация об архиве")
         self.setWindowIcon(icons.icon("info"))
         self.resize(460, 430)
 
@@ -75,7 +78,7 @@ class InfoDialog(QDialog):
         except OSError:
             physical = 0
 
-        group = QGroupBox("Общие сведения")
+        group = QGroupBox("Общая информация")
         form = QFormLayout(group)
         form.setSpacing(4)
         form.addRow("Полный путь", _wrapped(os.path.dirname(info.path) or "/"))
@@ -1099,6 +1102,7 @@ class AboutDialog(QDialog):
         for caption, url in (
             ("Веб-сайт", WEBSITE),
             ("Исходный код", REPOSITORY),
+            ("Форк", FORK),
             (f"Создано {AUTHOR}", PORTFOLIO),
         ):
             links_layout.addWidget(_link_row(caption, url, colors))
@@ -1358,10 +1362,10 @@ def _help_overview() -> str:
         "<b>Параметры...</b> открывает полный модуль SFX. Уже существующий "
         "архив конвертируется так же через <b>Команды &gt; Конвертировать "
         "архив в SFX</b> (Alt+S).</p>"
-        + _section("Распаковка")
-        + "<p><b>Распаковать в...</b> (Alt+E) спрашивает, куда должны попасть "
+        + _section("Извлечение")
+        + "<p><b>Извлечь файлы...</b> (Alt+E) спрашивает, куда должны попасть "
         "файлы и как обращаться с существующими. <b>Alt+W</b> распаковывает "
-        "прямо в текущую папку. <b>Проверить</b> (Alt+T) проверяет архив, "
+        "прямо в текущую папку. <b>Тест</b> (Alt+T) проверяет архив, "
         "ничего не записывая.</p>"
         + _section("Защита и восстановление")
         + "<p>Запись восстановления (Alt+P) позволяет позже исправить повреждённый "
@@ -1395,11 +1399,11 @@ def _help_shortcuts() -> str:
         + _rows(
             [
                 ("Alt+A", "Добавить выбранные файлы в архив"),
-                ("Alt+E", "Распаковать в выбранную папку"),
-                ("Alt+W", "Распаковать в текущую папку"),
-                ("Alt+T", "Проверить архив"),
+                ("Alt+E", "Извлечь в выбранную папку"),
+                ("Alt+W", "Извлечь в текущую папку"),
+                ("Alt+T", "Тест архива"),
                 ("Alt+V", "Просмотреть выбранный файл"),
-                ("Alt+I", "Сведения об архиве"),
+                ("Alt+I", "Информация об архиве"),
                 ("Alt+R", "Восстановить архив"),
                 ("Alt+P", "Добавить запись восстановления"),
                 ("Alt+S", "Конвертировать архив в самораспаковывающийся"),
@@ -1470,7 +1474,7 @@ def _help_formats() -> str:
         + _section("Инструменты командной строки")
         + _rows(
             [
-                ("unrar", "Читает, распаковывает и проверяет RAR-архивы. "
+                ("unrar", "Читает, извлекает и проверяет RAR-архивы. "
                           "Нужен вообще для открытия .rar файлов."),
                 ("rar", "Создаёт и изменяет RAR-архивы: сжатие, "
                         "записи восстановления, защита, SFX. Shareware от "

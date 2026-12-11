@@ -27,8 +27,9 @@ os.makedirs(folder)
 gone = os.path.join(root, "gone.rar")
 
 print("== the flag table")
-check("four actions", set(ACTION_FLAGS) ==
-      {"--extract-here", "--extract-to", "--add", "--test"}, ACTION_FLAGS)
+check("five actions", set(ACTION_FLAGS) ==
+      {"--extract-here", "--extract-to", "--extract-folder", "--add",
+       "--test"}, ACTION_FLAGS)
 check("every action has a short form",
       all(len(s) == 2 and s.startswith("-") for s in ACTION_FLAGS.values()),
       ACTION_FLAGS)
@@ -166,7 +167,11 @@ else:
 print("== the desktop files still call it correctly")
 desktop = open(os.path.join(ROOT, "assets", "linrar.desktop")).read()
 installer = open(os.path.join(ROOT, "install.sh")).read()
-for long in ACTION_FLAGS:
+# The context menus offer these; --test stays a command-line-only action.
+MENU_FLAGS = {"--extract-here", "--extract-to", "--extract-folder", "--add"}
+check("the menus offer only real actions", MENU_FLAGS <= set(ACTION_FLAGS),
+      MENU_FLAGS)
+for long in MENU_FLAGS:
     check(f"linrar.desktop uses {long}", long in desktop)
     check(f"install.sh uses {long}", long in installer)
 

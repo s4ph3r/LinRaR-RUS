@@ -328,7 +328,7 @@ def search_archive(
             path = _locate(workdir, entry.name, index)
             if path is None:
                 result.matches.append(
-                    Match(name=entry.name, skipped="не удалось распаковать")
+                    Match(name=entry.name, skipped="не удалось извлечь")
                 )
                 continue
             matches, read = search_file(path, entry.name, query)

@@ -356,6 +356,6 @@ class ArchiveBackend:
             raise OperationError(
                 f"{os.path.basename(path)} сообщает о {count:,} файлах — "
                 f"это больше, чем LinRAR готов показать ({MAX_ENTRIES:,}).\n\n"
-                "Распакуйте его из терминала, если он действительно так велик:\n"
+                "Извлеките его из терминала, если он действительно так велик:\n"
                 f"    unrar x {os.path.basename(path)}"
             )

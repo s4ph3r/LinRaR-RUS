@@ -196,6 +196,77 @@ check("the status bar reports the free space", "Свободно" in w.space_lab
 check("and names the filesystem in its tooltip",
       "занято" in w.space_label.toolTip(), w.space_label.toolTip())
 
+# -- dropping files onto an open archive adds to it ---------------------
+print("== dropping files onto an open archive")
+from linrar.core.backends.zip import ZipBackend
+from linrar.core.models import ArchiveFormat
+from PyQt6.QtCore import QMimeData, QPointF, QUrl, Qt
+from PyQt6.QtGui import QDropEvent
+
+drop_arc = f"{root}/drop.zip"
+ZipBackend().create(
+    [f"{src}/one.txt"],
+    CompressOptions(
+        archive_path=drop_arc, format=ArchiveFormat.ZIP, base_folder=src
+    ),
+)
+w.navigate_to(root)
+check("the drop target opens", w.open_archive(drop_arc))
+
+extra = os.path.join(root, "extra")
+os.makedirs(extra, exist_ok=True)
+with open(f"{extra}/added.txt", "w") as fh:
+    fh.write("added by drop")
+
+
+def drop(*paths):
+    """What a file manager sends when files are dropped on the window."""
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile(p) for p in paths])
+    w.dropEvent(
+        QDropEvent(
+            QPointF(10, 10),
+            Qt.DropAction.CopyAction,
+            mime,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+    )
+
+
+names = [i.name for i in w.model.items if not i.is_parent]
+check("before the drop the archive holds one file", names == ["one.txt"], names)
+drop(f"{extra}/added.txt")
+names = [i.name for i in w.model.items if not i.is_parent]
+check("the dropped file is now inside the archive", "added.txt" in names, names)
+drop(f"{src}/inner")
+members = [e.name for e in ZipBackend().read_info(drop_arc).entries]
+check(
+    "a dropped folder goes in with its contents",
+    any(m.startswith("inner/") for m in members),
+    members,
+)
+
+# -- extracting into a folder named after the archive -------------------
+print("== extracting into a folder named after the archive")
+folder_arc = os.path.join(root, "nested.zip")
+ZipBackend().create(
+    [f"{src}/one.txt", f"{src}/inner"],
+    CompressOptions(
+        archive_path=folder_arc, format=ArchiveFormat.ZIP, base_folder=src
+    ),
+)
+w.navigate_to(root)
+w.extract_paths([folder_arc], ask_options=False, into_folder=True)
+landed = os.path.join(root, "nested")
+check("the folder is named after the archive", os.path.isdir(landed), landed)
+check(
+    "and holds the archive's contents",
+    os.path.isfile(os.path.join(landed, "one.txt"))
+    and os.path.isfile(os.path.join(landed, "inner", "two.txt")),
+    os.listdir(landed) if os.path.isdir(landed) else "missing",
+)
+
 w.close()
 import shutil; shutil.rmtree(root, ignore_errors=True)
 shutil.rmtree(_CONF, ignore_errors=True)

@@ -100,7 +100,7 @@ def convert_archive(
 
     workdir = tempfile.mkdtemp(prefix="linrar-convert-")
     try:
-        ctx.on_message(f"Распаковка {os.path.basename(source)}...")
+        ctx.on_message(f"Извлечение {os.path.basename(source)}...")
         backend.extract(
             source,
             ExtractOptions(

@@ -163,7 +163,7 @@ class ThemePreview(QFrame):
         )
         self._buttons: list[QAction] = []
         for name, caption in (
-            ("add", "Добавить"), ("extract-to", "Распаковать"), ("test", "Проверить"),
+            ("add", "Добавить"), ("extract-to", "Извлечь"), ("test", "Тест"),
             ("view", "Просмотр"), ("delete", "Удалить"), ("find", "Поиск"),
         ):
             action = QAction(caption, self)

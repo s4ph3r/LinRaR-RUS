@@ -53,8 +53,9 @@ USAGE = """LinRAR для Linux: архивный менеджер в стиле 
 
 Использование:
   linrar [ФАЙЛ|ПАПКА]                открыть архив или перейти к папке
-  linrar -x, --extract-here ФАЙЛ...  распаковать каждый архив рядом с ним
-  linrar -X, --extract-to   ФАЙЛ...  распаковать, спросив куда и как
+  linrar -x, --extract-here ФАЙЛ...  извлечь каждый архив рядом с ним
+  linrar -X, --extract-to   ФАЙЛ...  извлечь, спросив куда и как
+  linrar -f, --extract-folder ФАЙЛ...  извлечь каждый архив в папку с его именем
   linrar -a, --add          ФАЙЛ...  добавить файлы в новый архив
   linrar -t, --test         ФАЙЛ...  проверить каждый архив на повреждения
   linrar -i, --inspect      ФАЙЛ...  сообщить, чем файл является на самом деле, и напечатать его
@@ -81,6 +82,7 @@ WinRAR или 7-Zip; под WSL устанавливайте LinRAR внутри
 ACTION_FLAGS: dict[str, str] = {
     "--extract-here": "-x",
     "--extract-to": "-X",
+    "--extract-folder": "-f",
     "--add": "-a",
     "--test": "-t",
 }
@@ -235,6 +237,8 @@ def _run_action(window: MainWindow, action: str, paths: list[str]) -> None:
         window.extract_paths(paths, ask_options=False)
     elif action == "--extract-to":
         window.extract_paths(paths, ask_options=True)
+    elif action == "--extract-folder":
+        window.extract_paths(paths, ask_options=False, into_folder=True)
     elif action == "--test":
         window.test_paths(paths)
 

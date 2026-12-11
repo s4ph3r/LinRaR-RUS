@@ -116,7 +116,7 @@ STAGES: Tuple[Tuple[str, str, int], ...] = (
     ("check", "Проверка обновлений", 3),
     ("download", "Скачивание обновления", 52),
     ("verify", "Проверка загрузки", 7),
-    ("unpack", "Распаковка", 8),
+    ("unpack", "Извлечение", 8),
     ("backup", "Резервное копирование текущей версии", 8),
     ("install", "Установка", 20),
     ("done", "Завершено", 2),
@@ -756,7 +756,7 @@ def unpack(path: str, update: Update, ctx: UpdateContext, *, directory: str = ""
     os.makedirs(directory, exist_ok=True)
 
     prefix = f"linrar-{update.version}"
-    ctx.log(f"Распаковка {os.path.basename(path)}")
+    ctx.log(f"Извлечение {os.path.basename(path)}")
     try:
         with tarfile.open(path, "r:gz") as archive:
             members = list(_safe_members(archive, directory, prefix))
@@ -770,13 +770,13 @@ def unpack(path: str, update: Update, ctx: UpdateContext, *, directory: str = ""
                     ctx.progress(int(index * 100 / len(members)))
                 ctx.checkpoint()
     except (tarfile.TarError, OSError) as error:
-        raise UpdateError("Архив обновления не удалось распаковать.",
+        raise UpdateError("Архив обновления не удалось извлечь.",
                           str(error)) from None
 
     unpacked = os.path.join(directory, prefix)
     _sanity_check(unpacked, update)
     ctx.progress(100)
-    ctx.log(f"Распаков {len(members)} файлов в {unpacked}")
+    ctx.log(f"Извлечено {len(members)} файлов в {unpacked}")
     return unpacked
 
 

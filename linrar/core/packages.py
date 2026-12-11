@@ -284,7 +284,7 @@ DEPENDENCIES: list[Dependency] = [
         key="unrar",
         name="UnRAR",
         description=(
-            "Читает, распаковывает и проверяет RAR-архивы. Нужно вообще для "
+            "Читает, извлекает и проверяет RAR-архивы. Нужно вообще для "
             "открытия .rar файлов."
         ),
         binaries=("unrar",),

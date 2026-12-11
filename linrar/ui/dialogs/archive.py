@@ -299,7 +299,7 @@ class ArchiveDialog(QDialog):
         self.solid_check = QCheckBox("Создать solid-архив")
         self.recovery_check = QCheckBox("Добавить запись восстановления")
         self.test_check = QCheckBox("Проверить файлы в архиве")
-        self.lock_check = QCheckBox("Защитить архив")
+        self.lock_check = QCheckBox("Защита архива")
 
         options_layout.addWidget(self.delete_check)
         options_layout.addWidget(self.sfx_check)

@@ -482,10 +482,12 @@ check("and how to check the result", "--config-info" in template.stdout)
 
 shipped = write("shipped.conf", template.stdout)
 inert = SystemConfig([shipped])
-check("as it ships it sets nothing", inert.values == {}, inert.values)
+check("as it ships it sets the three defaults",
+      inert.values == {"toolbar/icon_size": "48", "view/show_tree": "false",
+                       "view/theme": "winrar-classic-dark"}, inert.values)
 check("locks nothing", not inert.patterns and not inert.lock_all)
 check("parses without complaint", not inert.problems, inert.problems)
-check("and so changes nothing at all", not inert.active)
+check("and it takes effect", inert.active)
 
 # Every key the template offers has to be one LinRAR actually reads.
 offered = set()
@@ -496,6 +498,10 @@ for line in template.stdout.splitlines():
         section = stripped[1:-1]
     elif stripped.startswith(";") and "=" in stripped and section:
         key = stripped[1:].split("=", 1)[0].strip()
+        if key and " " not in key:
+            offered.add(f"{section}/{key}")
+    elif "=" in stripped and section:
+        key = stripped.split("=", 1)[0].strip()
         if key and " " not in key:
             offered.add(f"{section}/{key}")
 unknown = sorted(

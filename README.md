@@ -81,8 +81,10 @@ GUI для WinRAR не существовало никогда. LinRAR — и е
 - **Установщик**: `install.sh`, `uninstall.sh`, `run.sh` — все сообщения,
   подсказки и вывод в терминале
 - **Контекстное меню** во всех файловых менеджерах (Nemo, Caja, Thunar,
-  Dolphin, PCManFM, Krusader, Deepin и др.): «Распаковать здесь»,
-  «Распаковать в...», «Добавить в архив...», «Проверить архив»
+  Dolphin, PCManFM, Krusader, Deepin и др.): «Извлечь в текущую папку»,
+  «Извлечь в...», «Извлечь в новую папку», «Добавить в архив...».
+  В Nemo пункт извлечения в папку подставляет имя архива: для backup.rar
+  он называется «Извлечь в "backup/"».
 - **Документация**: README.md, CHANGELOG.md, docs/USAGE.md, docs/INSTALL.md,
   docs/THEMES.md, docs/ARCHITECTURE.md, docs/DEVELOPMENT.md,
   docs/VERSIONING.md

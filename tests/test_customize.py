@@ -47,7 +47,7 @@ def toolbar_keys(window):
 check("default toolbar built", "add" in toolbar_keys(win) and "dependencies" in toolbar_keys(win))
 check("separators present",
       sum(1 for a in win.toolbar.actions() if a.isSeparator()) >= 3)
-check("captions are the short ones", win.act_extract_to.iconText() == "Распаковать в...")
+check("captions are the short ones", win.act_extract_to.iconText() == "Извлечь...")
 
 SETTINGS.set("toolbar/items", ["find", "|", "add", "bogus-key"])
 SETTINGS.set("toolbar/icon_size", 16)
@@ -198,9 +198,10 @@ check("packages.privileged delegates",
 print("== command line actions")
 from linrar import app as app_module
 check("actions declared", set(app_module.ACTION_FLAGS) ==
-      {"--extract-here", "--extract-to", "--add", "--test"})
+      {"--extract-here", "--extract-to", "--extract-folder", "--add",
+       "--test"})
 check("and each has the short form the help text promises",
-      set(app_module.ACTION_FLAGS.values()) == {"-x", "-X", "-a", "-t"},
+      set(app_module.ACTION_FLAGS.values()) == {"-x", "-X", "-f", "-a", "-t"},
       app_module.ACTION_FLAGS)
 check("extract_paths exists", callable(win.extract_paths))
 check("test_paths exists", callable(win.test_paths))

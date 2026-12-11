@@ -108,7 +108,7 @@ class WizardDialog(QDialog):
         layout.addWidget(QLabel("Что вы хотите сделать?"))
 
         self.task_group = QButtonGroup(self)
-        self.task_unpack = QRadioButton("Распаковать архив")
+        self.task_unpack = QRadioButton("Извлечь архив")
         self.task_create = QRadioButton("Создать новый архив")
         self.task_add = QRadioButton("Добавить файлы в существующий архив")
         self.task_unpack.setChecked(True)
@@ -244,12 +244,12 @@ class WizardDialog(QDialog):
 
         if index == 1:
             self.archive_prompt.setText(
-                "Выберите архив для распаковки."
+                "Выберите архив для извлечения."
                 if self.selected_task == TASK_UNPACK
                 else "Выберите архив, в который добавить файлы."
             )
         if index == 3:
-            self.destination_prompt.setText("Куда распаковать файлы?")
+            self.destination_prompt.setText("Куда извлечь файлы?")
         if index == 4:
             self.summary_label.setText(self._summary_text())
 
@@ -263,10 +263,10 @@ class WizardDialog(QDialog):
                 )[0]
                 target = os.path.join(target, stem)
             return (
-                f"<b>Распаковка архива</b><br><br>"
+                f"<b>Извлечение архива</b><br><br>"
                 f"Архив: {self.archive_edit.text()}<br>"
-                f"Распаковать в: {target}<br><br>"
-                "Откроется диалог распаковки, чтобы вы могли настроить "
+                f"Извлечь в: {target}<br><br>"
+                "Откроется диалог извлечения, чтобы вы могли настроить "
                 "параметры перезаписи."
             )
         files = "<br>".join(

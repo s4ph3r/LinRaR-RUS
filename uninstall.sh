@@ -284,7 +284,7 @@ for base in "$USER_DATA" /usr/local/share /usr/share; do
     remove_path "${base}/pixmaps/${APP_ID}.png"
     remove_path "${base}/kio/servicemenus/${APP_ID}.desktop"
     remove_path "${base}/kservices5/ServiceMenus/${APP_ID}.desktop"
-    for action in extract-here extract-to compress; do
+    for action in extract-here extract-to extract-folder compress test; do
         remove_path "${base}/nemo/actions/${APP_ID}-${action}.nemo_action"
     done
     for manager in nautilus nemo caja; do

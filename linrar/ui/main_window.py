@@ -41,6 +41,7 @@ from ..core.models import (
     OperationError,
     OverwriteMode,
     PasswordRequired,
+    UpdateMode,
     format_size,
     format_size_short,
 )
@@ -92,19 +93,19 @@ from .foldertree import FolderTree
 #: The Customize dialog offers exactly this list, in this order.
 TOOLBAR_CATALOGUE: list[tuple[str, str, str]] = [
     ("add", "act_add", "Добавить"),
-    ("extract_to", "act_extract_to", "Распаковать в..."),
-    ("extract_here", "act_extract_here", "Распаковать"),
-    ("test", "act_test", "Проверить"),
+    ("extract_to", "act_extract_to", "Извлечь..."),
+    ("extract_here", "act_extract_here", "Извлечь"),
+    ("test", "act_test", "Тест"),
     ("view", "act_view", "Просмотр"),
     ("delete", "act_delete", "Удалить"),
     ("rename", "act_rename", "Переименовать"),
     ("find", "act_find", "Поиск"),
     ("wizard", "act_wizard", "Мастер"),
-    ("info", "act_info", "Сведения"),
+    ("info", "act_info", "Информация"),
     ("properties", "act_properties", "Свойства"),
     ("repair", "act_repair", "Восстановить"),
     ("comment", "act_comment", "Комментарий"),
-    ("protect", "act_protect", "Защитить"),
+    ("protect", "act_protect", "Защита"),
     ("lock", "act_lock", "Заблокировать"),
     ("sfx", "act_sfx", "SFX"),
     ("convert", "act_convert_archives", "Конвертировать"),
@@ -244,15 +245,15 @@ class MainWindow(QMainWindow):
             "Добавить выбранные файлы в архив",
         )
         self.act_extract_to = self._act(
-            "&Распаковать файлы", "extract-to", "Alt+E", self.cmd_extract_to,
-            "Распаковать файлы в выбранную папку",
+            "&Извлечь в указанную папку", "extract-to", "Alt+E", self.cmd_extract_to,
+            "Извлечь файлы в выбранную папку",
         )
         self.act_extract_here = self._act(
-            "Распаковать в текущую папку", "extract", "Alt+W",
+            "Извлечь в текущую папку", "extract", "Alt+W",
             self.cmd_extract_here,
         )
         self.act_test = self._act(
-            "&Проверить файлы в архиве", "test", "Alt+T", self.cmd_test,
+            "&Тест архива", "test", "Alt+T", self.cmd_test,
             "Проверить архив на ошибки",
         )
         self.act_view = self._act(
@@ -281,7 +282,7 @@ class MainWindow(QMainWindow):
             "&Комментарий архива", "comment", "Alt+M", self.cmd_comment,
         )
         self.act_protect = self._act(
-            "&Защитить архив", "protect", "Alt+P", self.cmd_protect,
+            "&Защита архива", "protect", "Alt+P", self.cmd_protect,
             "Добавить запись восстановления, чтобы можно было исправить повреждения",
         )
         self.act_sfx = self._act(
@@ -300,7 +301,7 @@ class MainWindow(QMainWindow):
             "Проверить, вышла ли новая версия LinRAR",
         )
         self.act_lock = self._act(
-            "&Защитить паролем", "lock", "", self.cmd_lock,
+            "&Защита паролем", "lock", "", self.cmd_lock,
             "Запретить любые дальнейшие изменения архива",
         )
         self.act_password = self._act(
@@ -1680,7 +1681,7 @@ class MainWindow(QMainWindow):
             if workdir in self._temp_dirs:
                 self._temp_dirs.remove(workdir)
             self.statusBar().showMessage(
-                f"Не удалось распаковать файлы: {exc.message}", 8000
+                f"Не удалось извлечь файлы: {exc.message}", 8000
             )
             return None
         return workdir
@@ -1710,7 +1711,7 @@ class MainWindow(QMainWindow):
         if total > self.DRAG_LIMIT:
             self.statusBar().showMessage(
                 f"{format_size(total)} байт слишком много для перетаскивания: "
-                "используйте Распаковывать вместо этого",
+                "используйте Извлекать вместо этого",
                 8000,
             )
             return []
@@ -1745,6 +1746,11 @@ class MainWindow(QMainWindow):
             return
         event.acceptProposedAction()
 
+        if self.in_archive:
+            # With an archive open, dropping files onto the window means
+            # adding them to that archive.
+            self._add_to_open_archive(paths)
+            return
         if len(paths) == 1 and os.path.isdir(paths[0]):
             self.navigate_to(paths[0])
             return
@@ -1752,6 +1758,67 @@ class MainWindow(QMainWindow):
             self.open_archive(paths[0])
             return
         self.cmd_add(paths)
+
+    def _add_to_open_archive(self, paths: list[str]) -> None:
+        """Add files dropped onto the window to the archive that is open.
+
+        Every backend already knows how to add into an existing archive
+        (``rar a``, the ZIP backend merges with the entries it finds, ``7z a``
+        appends), so all that was missing was the flow: dropping files onto
+        an open archive used to open the create-a-new-archive dialog instead.
+        """
+        backend = self._backend_for_open_archive()
+        if backend is None or self.archive_path is None or self.archive_info is None:
+            return
+        if self.archive_info.locked:
+            self.statusBar().showMessage(
+                f"{os.path.basename(self.archive_path)}: архив защищён от изменений",
+                5000,
+            )
+            return
+        paths = [p for p in paths if os.path.exists(p)]
+        if not paths:
+            return
+
+        archive_path = self.archive_path
+        fmt = self.archive_info.format
+        # Store names relative to the folder that actually contains the
+        # dropped items, the way cmd_add does for a picked selection.
+        base = os.path.commonpath(
+            [os.path.dirname(os.path.abspath(p)) or "/" for p in paths]
+        )
+
+        def make_work(password: Optional[str]):
+            options = CompressOptions(
+                archive_path=archive_path,
+                format=fmt,
+                update_mode=UpdateMode.ADD_REPLACE,
+                base_folder=base,
+            )
+            # whatever password the archive is known by (remembered for the
+            # session, or just entered for this operation)
+            options.password = password
+
+            def work(ctx: TaskContext):
+                backend.create(paths, options, ctx)
+                return archive_path
+
+            return work
+
+        plan = _size_plan(paths)
+        ok, _result = self._run_with_password(
+            make_work,
+            f"Добавление в {os.path.basename(archive_path)}",
+            sum(plan.values()),
+            len(plan),
+            plan=plan,
+            archive_path=archive_path,
+        )
+        if ok:
+            self.refresh()
+            self.statusBar().showMessage(
+                f"Добавлено в {os.path.basename(archive_path)}", 5000
+            )
 
     # ------------------------------------------------------------------
     # task helper
@@ -2160,7 +2227,7 @@ class MainWindow(QMainWindow):
             self,
             "LinRAR",
             f"Самораспаковывающийся AppImage создан:\n{path}\n\n"
-            "Запустите его для распаковки, или из терминала:\n"
+            "Запустите его для извлечения, или из терминала:\n"
             f"    {os.path.basename(path)} --help",
         )
 
@@ -2197,33 +2264,49 @@ class MainWindow(QMainWindow):
 
     # -- entry points for the file manager's right-click menu --------------
 
-    def extract_paths(self, paths: list[str], ask_options: bool) -> None:
+    def extract_paths(
+        self, paths: list[str], ask_options: bool, into_folder: bool = False
+    ) -> None:
         """Unpack each archive in *paths*, one after the other.
 
         The window is left exactly as it was.  WinRAR's *Extract here* never
         navigates anywhere, it puts a progress box on screen and gets on with
         it, and opening each archive in the browser first was both slower and
         a surprise, since it left the user somewhere they did not ask to be.
+
+        With *into_folder*, each archive lands in a folder of its own named
+        after the archive, next to it, instead of loose in the current one.
         """
         done = 0
         for path in paths:
-            if self.extract_archive(path, ask_options):
+            destination = None
+            if into_folder:
+                stem = _archive_stem(path)
+                destination = os.path.join(
+                    os.path.dirname(os.path.abspath(path)), stem
+                )
+            if self.extract_archive(path, ask_options, destination=destination):
                 done += 1
         if paths and not self.in_archive:
             # New files may have appeared in the folder on screen.
             self._populate_filesystem(self._current_name())
         if done and len(paths) > 1:
             self.statusBar().showMessage(
-                f"Распаковано {done} из {len(paths)} архивов", 6000
+                f"Извлечено {done} из {len(paths)} архивов", 6000
             )
 
-    def extract_archive(self, path: str, ask_options: bool) -> bool:
+    def extract_archive(
+        self, path: str, ask_options: bool, destination: Optional[str] = None
+    ) -> bool:
         """Extract one whole archive without opening it in the window."""
         result = self.read_archive(path)
         if result is None:
             return False
         backend, info, password, path = result
-        return self._extract_from(backend, info, path, password, [], ask_options)
+        return self._extract_from(
+            backend, info, path, password, [], ask_options,
+            destination=destination,
+        )
 
     def test_paths(self, paths: list[str]) -> None:
         """Check each archive, again without opening any of them."""
@@ -2253,9 +2336,10 @@ class MainWindow(QMainWindow):
         password: Optional[str],
         members: list[str],
         ask_options: bool,
+        destination: Optional[str] = None,
     ) -> bool:
         """The one extraction path, whether or not the archive is on screen."""
-        default_dir = os.path.dirname(archive_path)
+        default_dir = destination or os.path.dirname(archive_path)
 
         if ask_options:
             dialog = ExtractDialog(
@@ -2307,7 +2391,7 @@ class MainWindow(QMainWindow):
 
         ok, _destination = self._run_with_password(
             make_work,
-            f"Распаковка из {os.path.basename(archive_path)}",
+            f"Извлечение из {os.path.basename(archive_path)}",
             total,
             len(plan),
             plan=plan,
@@ -2322,7 +2406,7 @@ class MainWindow(QMainWindow):
                 return False
             final = deploy[1]
 
-        self.statusBar().showMessage(f"Распакован в {final}", 6000)
+        self.statusBar().showMessage(f"Извлечён в {final}", 6000)
         if options.open_when_done:
             QDesktopServices.openUrl(QUrl.fromLocalFile(final))
         return True
@@ -2362,13 +2446,13 @@ class MainWindow(QMainWindow):
             self,
             "Требуется доступ администратора",
             f"{destination}\n\nне может быть записано от имени {getpass.getuser()}.\n\n"
-            "Распаковать с правами администратора?",
+            "Извлечь с правами администратора?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return False
-        if not self._request_elevation("Распаковка в защищённую папку"):
+        if not self._request_elevation("Извлечение в защищённую папку"):
             return False
 
         staging = tempfile.mkdtemp(prefix="linrar-elevated-")
@@ -2581,7 +2665,7 @@ class MainWindow(QMainWindow):
                     extracted = os.path.join(root, item.name)
                     break
         if not os.path.isfile(extracted):
-            QMessageBox.warning(self, "LinRAR", "Не удалось распаковать файл.")
+            QMessageBox.warning(self, "LinRAR", "Не удалось извлечь файл.")
             return
 
         try:
@@ -2833,7 +2917,7 @@ class MainWindow(QMainWindow):
         if backend is None or self.archive_path is None:
             return
         percent, ok = QInputDialog.getInt(
-            self, "Защитить архив", "Размер записи восстановления (% архива):", 3, 1, 100
+            self, "Защита архива", "Размер записи восстановления (% архива):", 3, 1, 100
         )
         if not ok:
             return
@@ -2858,7 +2942,7 @@ class MainWindow(QMainWindow):
             return
         reply = QMessageBox.question(
             self,
-            "Защитить архив",
+            "Защита архива",
             "Защита запрещает любые дальнейшие изменения этого архива.\n\n"
             "Это нельзя отменить. Продолжить?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
